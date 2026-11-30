@@ -17,3 +17,9 @@ Limits today: the pedestrian slides (no walk animation), wears his own clothes, 
 Stand within 60 m of walking pedestrians or there is nobody to borrow.
 
 To switch it off: put `off` in `shvi\remote.txt` (takes effect within a second).
+
+## If remote_status.txt says mode=blocked, "required native unavailable"
+
+The game's ScriptHook native table is older than the one this plugin was built against. Back up the game's
+`shvi\natives\1794606036.json` and replace it with `shvi\natives\1794606036.json` from this kit, then restart.
+The line after "required native unavailable" in `shvi\shvi.log` names the missing native.
