@@ -1,0 +1,2 @@
+73c8e01a910697c9945b7ab0c766e54358a11fbaa3d6ba04a68606787b505f0e *runtime/victory.exe
+b881f221c8cf4b59b991fdec10540f228406ef069359fb2486ab6d8e59cb5911 *shvi/plugins/vicewire_remote.asi

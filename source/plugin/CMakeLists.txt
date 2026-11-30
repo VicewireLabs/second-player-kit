@@ -1,0 +1,28 @@
+cmake_minimum_required(VERSION 3.24)
+project(vicewire_remote LANGUAGES C CXX)
+
+set(SHVI_SDK "" CACHE PATH "ScriptHook VI SDK checkout")
+if(NOT EXISTS "${SHVI_SDK}/sdk/cmake/ShviMod.cmake")
+  message(FATAL_ERROR "Set -DSHVI_SDK=<scripthook-vi checkout>")
+endif()
+if(NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+  message(FATAL_ERROR "vicewire_remote requires Windows x64 MSVC")
+endif()
+
+set(SHVI_BUILD_SIM OFF CACHE BOOL "" FORCE)
+include("${SHVI_SDK}/sdk/cmake/ShviMod.cmake")
+shvi_add_mod(vicewire_remote SOURCES vicewire_remote.cpp remote_state.cpp NO_INSTALL)
+target_compile_options(vicewire_remote PRIVATE /W4)
+
+enable_testing()
+add_executable(remote_state_tests remote_state_tests.cpp remote_state.cpp)
+target_compile_features(remote_state_tests PRIVATE cxx_std_20)
+target_compile_options(remote_state_tests PRIVATE /W4)
+add_test(NAME remote_state COMMAND remote_state_tests)
+
+add_executable(remote_runtime_tests remote_runtime_tests.cpp remote_state.cpp)
+target_include_directories(remote_runtime_tests PRIVATE "${SHVI_SDK}/sdk/include")
+target_compile_features(remote_runtime_tests PRIVATE cxx_std_20)
+target_compile_definitions(remote_runtime_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(remote_runtime_tests PRIVATE /W4)
+add_test(NAME remote_runtime COMMAND remote_runtime_tests)

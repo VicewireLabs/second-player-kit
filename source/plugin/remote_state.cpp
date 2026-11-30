@@ -1,0 +1,199 @@
+#include "remote_state.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <charconv>
+#include <cmath>
+#include <numbers>
+
+namespace remote {
+namespace {
+
+constexpr std::array<std::uint8_t, kHeaderBytes> kHeader{
+    'V', 'W', 'R', 'M', 1, 0, kRecordBytes, 0, kSlots, 0, 0, 0, 0, 0, 0, 0,
+};
+constexpr auto kFullTurn = 2 * std::numbers::pi_v<float>;
+constexpr std::uint64_t kDelayMs = 100;
+constexpr std::uint64_t kExtrapolateMs = 100;
+constexpr std::uint64_t kMaxGapMs = 250;
+constexpr float kTeleportSquared = 15.0f * 15.0f;
+
+template <typename UInt>
+UInt read_le(std::span<const std::uint8_t> bytes, std::size_t offset) {
+    UInt value = 0;
+    for (std::size_t i = 0; i < sizeof(UInt); ++i) {
+        value |= static_cast<UInt>(bytes[offset + i]) << (8 * i);
+    }
+    return value;
+}
+
+float read_float(std::span<const std::uint8_t> bytes, std::size_t offset) {
+    return std::bit_cast<float>(read_le<std::uint32_t>(bytes, offset));
+}
+
+bool zeros(std::span<const std::uint8_t> bytes) {
+    return std::all_of(bytes.begin(), bytes.end(), [](auto byte) { return byte == 0; });
+}
+
+bool valid_pose(const Pose& pose) {
+    return plausible_position(pose.pos)
+        && std::isfinite(pose.heading) && std::abs(pose.heading) <= 64.0f
+        && distance_squared(pose.vel, {}) < 100.0f * 100.0f;
+}
+
+std::optional<Record> decode_record(std::span<const std::uint8_t> bytes) {
+    Record record;
+    record.kind = static_cast<Kind>(read_le<std::uint32_t>(bytes, 0));
+    if (record.kind == Kind::Empty) {
+        return zeros(bytes) ? std::optional{record} : std::nullopt;
+    }
+    record.key = {read_le<std::uint32_t>(bytes, 4), read_le<std::uint64_t>(bytes, 8)};
+    record.received_ms = read_le<std::uint64_t>(bytes, 16);
+    if (!record.key.peer || !record.key.generation) return std::nullopt;
+    if (record.kind == Kind::Left) {
+        return zeros(bytes.subspan(24)) ? std::optional{record} : std::nullopt;
+    }
+    if (record.kind != Kind::Pose) return std::nullopt;
+
+    record.seq = read_le<std::uint32_t>(bytes, 24);
+    record.pose.flags = read_le<std::uint32_t>(bytes, 28);
+    for (std::size_t i = 0; i < 3; ++i) {
+        record.pose.pos[i] = read_float(bytes, 32 + 4 * i);
+        record.pose.vel[i] = read_float(bytes, 44 + 4 * i);
+    }
+    record.pose.heading = read_float(bytes, 56);
+    record.pose.sender_ms = read_le<std::uint32_t>(bytes, 60);
+    return valid_pose(record.pose) ? std::optional{record} : std::nullopt;
+}
+
+bool newer(std::uint32_t seq, std::uint32_t previous) {
+    const auto delta = seq - previous;
+    return delta != 0 && delta < 0x8000'0000u;
+}
+
+Pose interpolate(const Record& a, const Record& b, std::uint64_t time) {
+    const float alpha = static_cast<float>(time - a.received_ms) / static_cast<float>(b.received_ms - a.received_ms);
+    auto pose = a.pose;
+    for (std::size_t i = 0; i < 3; ++i) {
+        pose.pos[i] = std::lerp(a.pose.pos[i], b.pose.pos[i], alpha);
+        pose.vel[i] = std::lerp(a.pose.vel[i], b.pose.vel[i], alpha);
+    }
+    pose.heading += alpha * std::remainder(b.pose.heading - a.pose.heading, kFullTurn);
+    return pose;
+}
+
+}  // namespace
+
+std::optional<Snapshot> decode(std::span<const std::uint8_t> bytes) {
+    if (bytes.size() != Bytes{}.size() || !std::equal(kHeader.begin(), kHeader.end(), bytes.begin())) {
+        return std::nullopt;
+    }
+    Snapshot result;
+    for (std::size_t i = 0; i < kSlots; ++i) {
+        const auto record = decode_record(bytes.subspan(kHeaderBytes + i * kRecordBytes, kRecordBytes));
+        if (!record) return std::nullopt;
+        result[i] = *record;
+    }
+    return result;
+}
+
+bool plausible_position(const Vec3& p) {
+    return std::abs(p[0]) < 20'000.0f && std::abs(p[1]) < 20'000.0f && std::abs(p[2]) < 3000.0f
+        && std::abs(p[0]) + std::abs(p[1]) > 1.0f;
+}
+
+float distance_squared(const Vec3& a, const Vec3& b) {
+    const auto dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
+    return dx * dx + dy * dy + dz * dz;
+}
+
+float engine_heading(float radians) {
+    const auto wrapped = std::fmod(radians, kFullTurn);
+    return wrapped < 0 ? wrapped + kFullTurn : wrapped;
+}
+
+void Track::accept(const Record& r, std::uint64_t now) {
+    if (r.kind == Kind::Empty || r.received_ms > now || r.key.generation < key_.generation) return;
+    if (r.kind == Kind::Pose && now - r.received_ms >= kTimeoutMs) return;
+    if (r.key.generation > key_.generation) {
+        key_ = r.key;
+        count_ = 0;
+        left_ = false;
+    }
+    if (r.key != key_ || left_) return;
+    if (r.kind == Kind::Left) {
+        left_ = true;
+        count_ = 0;
+        return;
+    }
+    if (count_) {
+        const auto& last = samples_[count_ - 1];
+        if (!newer(r.seq, last.seq) || r.received_ms < last.received_ms) return;
+        if (distance_squared(r.pose.pos, last.pose.pos) > kTeleportSquared || r.received_ms - last.received_ms > kMaxGapMs) {
+            count_ = 0;
+        } else if (r.received_ms == last.received_ms) {
+            samples_[count_ - 1] = r;
+            return;
+        }
+    }
+    if (count_ == samples_.size()) {
+        std::move(samples_.begin() + 1, samples_.end(), samples_.begin());
+        --count_;
+    }
+    samples_[count_++] = r;
+}
+
+std::optional<Pose> Track::sample(std::uint64_t now) const {
+    if (!count_) return std::nullopt;
+    const Record& last = samples_[count_ - 1];
+    if (now < last.received_ms || now - last.received_ms >= kTimeoutMs) return std::nullopt;
+    const auto time = now > kDelayMs ? now - kDelayMs : 0;
+    if (time <= samples_[0].received_ms) return samples_[0].pose;
+    for (std::size_t i = 1; i < count_; ++i) {
+        if (time < samples_[i].received_ms) return interpolate(samples_[i - 1], samples_[i], time);
+    }
+    auto pose = last.pose;
+    const float dt = static_cast<float>(std::min(time - last.received_ms, kExtrapolateMs)) / 1000.0f;
+    for (std::size_t i = 0; i < 3; ++i) pose.pos[i] += pose.vel[i] * dt;
+    return plausible_position(pose.pos) ? pose : last.pose;
+}
+
+std::string_view trim(std::string_view text) {
+    constexpr auto whitespace = " \t\r\n";
+    const auto first = text.find_first_not_of(whitespace);
+    if (first == std::string_view::npos) return {};
+    return text.substr(first, text.find_last_not_of(whitespace) - first + 1);
+}
+
+Mode parse_mode(std::string_view text) {
+    const auto setting = trim(text);
+    if (setting == "on") return Mode::Wrapper;
+    if (setting == "on ambient") return Mode::Ambient;
+    if (setting == "on lead") return Mode::Lead;
+    if (setting == "on lead free") return Mode::LeadFree;
+    if (setting == "on ghost") return Mode::Ghost;
+    if (setting == "on ghost lead") return Mode::GhostLead;
+    return Mode::Off;
+}
+
+std::optional<ModelList> parse_models(std::string_view text) {
+    if (text.size() > kModelFileBytes) return std::nullopt;
+    ModelList models;
+    while (!text.empty()) {
+        const auto end = text.find('\n');
+        auto line = text.substr(0, end);
+        text = end == std::string_view::npos ? std::string_view{} : text.substr(end + 1);
+        line = trim(line.substr(0, line.find('#')));
+        if (line.empty()) continue;
+        if (models.size == models.keys.size() || line.size() != 18 || !line.starts_with("0x")) return std::nullopt;
+        std::uint64_t key = 0;
+        const auto result = std::from_chars(line.data() + 2, line.data() + line.size(), key, 16);
+        const auto used = models.keys.begin() + models.size;
+        if (result.ec != std::errc{} || result.ptr != line.data() + line.size() || key <= UINT32_MAX
+            || std::find(models.keys.begin(), used, key) != used) return std::nullopt;
+        models.keys[models.size++] = key;
+    }
+    return models.size ? std::optional{models} : std::nullopt;
+}
+
+}  // namespace remote

@@ -1,0 +1,84 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string_view>
+
+namespace remote {
+
+inline constexpr std::size_t kSlots = 8;
+inline constexpr std::size_t kHeaderBytes = 16;
+inline constexpr std::size_t kRecordBytes = 64;
+inline constexpr std::uint64_t kTimeoutMs = 3000;
+inline constexpr std::size_t kModelFileBytes = 4096;
+
+using Bytes = std::array<std::uint8_t, kHeaderBytes + kSlots * kRecordBytes>;
+using Vec3 = std::array<float, 3>;
+
+struct Key {
+    std::uint32_t peer = 0;
+    std::uint64_t generation = 0;
+    bool operator==(const Key&) const = default;
+};
+
+enum class Kind : std::uint32_t { Empty, Pose, Left };
+
+struct Pose {
+    Vec3 pos{};
+    Vec3 vel{};
+    float heading = 0;
+    std::uint32_t flags = 0;
+    std::uint32_t sender_ms = 0;
+};
+
+struct Record {
+    Kind kind = Kind::Empty;
+    Key key{};
+    std::uint64_t received_ms = 0;
+    std::uint32_t seq = 0;
+    Pose pose{};
+};
+
+using Snapshot = std::array<Record, kSlots>;
+
+std::optional<Snapshot> decode(std::span<const std::uint8_t> bytes);
+bool plausible_position(const Vec3& position);
+float distance_squared(const Vec3& a, const Vec3& b);
+float engine_heading(float radians);
+
+class Track {
+public:
+    void accept(const Record& record, std::uint64_t now);
+    std::optional<Pose> sample(std::uint64_t now) const;
+    Key key() const { return key_; }
+
+private:
+    Key key_{};
+    bool left_ = false;
+    std::array<Record, 8> samples_{};
+    std::size_t count_ = 0;
+};
+
+std::string_view trim(std::string_view text);
+enum class Mode { Off, Wrapper, Ambient, Lead, LeadFree, Ghost, GhostLead };
+Mode parse_mode(std::string_view text);
+
+// Candidate mailbox extension. Only the local equipped key is sampled today.
+struct OutfitRecord {
+    std::uint64_t model = 0;
+    std::uint32_t equipped_key = 0;
+    std::uint16_t version = 1;
+    std::uint16_t reserved = 0;
+};
+static_assert(sizeof(OutfitRecord) == 16);
+
+struct ModelList {
+    std::array<std::uint64_t, 8> keys{};
+    std::size_t size = 0;
+};
+
+std::optional<ModelList> parse_models(std::string_view text);
+
+}  // namespace remote
