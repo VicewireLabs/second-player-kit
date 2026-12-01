@@ -196,4 +196,19 @@ std::optional<ModelList> parse_models(std::string_view text) {
     return models.size ? std::optional{models} : std::nullopt;
 }
 
+std::optional<Vec3> parse_point(std::string_view text) {
+    text = trim(text.substr(0, text.find('#')));
+    Vec3 point{};
+    for (std::size_t i = 0; i < point.size(); ++i) {
+        text = trim(text);
+        const auto end = text.find_first_of(" \t,");
+        const auto word = text.substr(0, end);
+        const auto result = std::from_chars(word.data(), word.data() + word.size(), point[i]);
+        if (word.empty() || result.ec != std::errc{} || result.ptr != word.data() + word.size()) return std::nullopt;
+        text = end == std::string_view::npos ? std::string_view{} : text.substr(end + 1);
+    }
+    if (!trim(text).empty() || !plausible_position(point)) return std::nullopt;
+    return point;
+}
+
 }  // namespace remote

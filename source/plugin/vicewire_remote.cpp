@@ -43,6 +43,12 @@ constexpr unsigned kDeleteTries = 8;
 constexpr int kTaskComplete = 5;
 constexpr int kTaskCanceled = 6;
 constexpr int kTaskFailed = 7;
+// Meeting point (remote_meet.txt): the local player is teleported there once the world is up.
+constexpr float kMeetNear = 30.0f;
+constexpr Ms kMeetSettle = 20000;
+constexpr Ms kMeetCheck = 8000;
+constexpr Ms kMeetTimeout = 45000;
+constexpr unsigned kMeetTries = 3;
 constexpr float kEnterRadius = 120.0f;
 constexpr float kLeaveRadius = 160.0f;
 // About 300 entities are in the ped pool in the city (birds included): 128 missed most of the street.
@@ -256,7 +262,7 @@ class Runtime {
 public:
     Runtime(const fs::path& dir, bool heap_ok)
         : control_(dir / L"remote.txt"), models_(dir / L"remote_models.txt"), status_(dir / L"remote_status.txt"),
-          status_temp_(dir / L"remote_status.txt.tmp"), heap_ok_(heap_ok) {}
+          status_temp_(dir / L"remote_status.txt.tmp"), meet_file_(dir / L"remote_meet.txt"), heap_ok_(heap_ok) {}
 
     std::uint32_t frame(Ms now) {
         if (shvi::api()->is_blocked()) return 0;
@@ -273,12 +279,23 @@ public:
             const auto setting = read_file(control_, 32);
             const Mode requested = setting ? remote::parse_mode(*setting) : Mode::Off;
             if (requested != requested_) set_requested(requested);
+            const auto point = read_file(meet_file_, 96);
+            const std::string text = point ? std::string(remote::trim(*point)) : std::string{};
+            if (text != meet_text_) {
+                meet_text_ = text;
+                meet_target_ = remote::parse_point(text);
+                meet_state_ = meet_target_ ? "waiting" : (text.empty() ? "none" : "invalid");
+                meet_seen_ = 0;
+                meet_next_ = 0;
+                meet_tries_ = 0;
+            }
         }
         if (!ever_requested_) {
             publish_status(now);
             return 0;
         }
         if (ready_) read_mailbox(now);
+        if (ready_ && requested_ != Mode::Off) meet(now);
 
         std::array<std::optional<Pose>, remote::kSlots> poses;
         unsigned peers = 0;
@@ -948,6 +965,71 @@ private:
         A::SET_ENTITY_COORDS(ref, {pos[0], pos[1], pos[2]}, false, false, false, false, -1.0f);
     }
 
+    // Puts the local player on the meeting point with the game's own teleport, which loads the area before it
+    // sets him down. Placing him directly (SET_ENTITY_COORDS, in hops of 100 m) dropped him under the map where
+    // the ground was not loaded yet and ended the game on the second fall (2026-12-01); the game's teleport
+    // landed within 0.3 m over 1.07 km, three times of three.
+    void meet(Ms now) {
+        const bool moving = std::strcmp(meet_state_, "moving") == 0;
+        if (!meet_target_ || now < meet_next_ || (!moving && std::strcmp(meet_state_, "waiting") != 0)) return;
+        const auto local = player();
+        if (!local.position_valid) {
+            meet_seen_ = 0;
+            return;
+        }
+        if (!meet_natives_) {
+            constexpr const char* needed[] = {"START_PLAYER_TELEPORT", "IS_PLAYER_TELEPORT_ACTIVE", "GET_PLAYER_INDEX",
+                                              "GET_ENTITY_HEADING", "IS_SCREEN_FADED_IN"};
+            if (!check_natives(needed)) {
+                meet_state_ = "blocked";
+                return;
+            }
+            meet_natives_ = true;
+        }
+        const auto dx = (*meet_target_)[0] - local.pos[0], dy = (*meet_target_)[1] - local.pos[1];
+        const bool at_point = std::hypot(dx, dy) <= kMeetNear;
+        if (moving) {
+            if (A::IS_PLAYER_TELEPORT_ACTIVE() && now - meet_started_ < kMeetTimeout) {
+                meet_next_ = now + 500;
+                return;
+            }
+            if (at_point) {
+                meet_state_ = "arrived";
+                shvi::api()->log("vicewire_remote: meet arrived");
+                return;
+            }
+            if (meet_tries_ >= kMeetTries) {
+                meet_state_ = "stopped";
+                failure("meet: the game's teleport did not reach the meeting point");
+                return;
+            }
+        } else {
+            // The world is up when the picture has faded in and he has stood in it for a while.
+            if (!A::IS_SCREEN_FADED_IN()) {
+                meet_seen_ = 0;
+                meet_next_ = now + 1000;
+                return;
+            }
+            if (!meet_seen_) meet_seen_ = now;
+            if (now - meet_seen_ < kMeetSettle) {
+                meet_next_ = now + 1000;
+                return;
+            }
+            // Already standing there: he is left alone.
+            if (at_point) {
+                meet_state_ = "arrived";
+                shvi::api()->log("vicewire_remote: meet arrived (already there)");
+                return;
+            }
+        }
+        A::START_PLAYER_TELEPORT(A::GET_PLAYER_INDEX(), {(*meet_target_)[0], (*meet_target_)[1], (*meet_target_)[2]},
+                                 A::GET_ENTITY_HEADING(local.ref), false, false, false, false, false, false);
+        ++meet_tries_;
+        meet_state_ = "moving";
+        meet_started_ = now;
+        meet_next_ = now + kMeetCheck;
+    }
+
     void apply_pose(Replica& r, const Pose& pose, Ms now) {
         const bool refresh = now >= r.refresh_pose;
         if (refresh || !r.applied || pose.pos != r.applied->pos) {
@@ -1003,11 +1085,12 @@ private:
         char data[kStatusBytes];
         const int size = std::snprintf(data, sizeof(data),
             "version=1\nmode=%s\nmailbox=%s\npeers=%u\npeds_alive=%u\ntasks_pending=%u\n"
-            "creates=%llu\ndeletes=%llu\nfailures=%llu\nlast_failure=%s\nspawn_calls=%llu\nlast_spawn_deferred=%s\nlast_spawn=%s\n",
+            "creates=%llu\ndeletes=%llu\nfailures=%llu\nlast_failure=%s\nspawn_calls=%llu\nlast_spawn_deferred=%s\nlast_spawn=%s\n"
+            "meet=%s\nmeet_tries=%u\n",
             mode, mailbox_.attached() ? "open" : "closed", peers, peds, pending,
             static_cast<unsigned long long>(creates_), static_cast<unsigned long long>(deletes_),
             static_cast<unsigned long long>(failures_), last_failure_, static_cast<unsigned long long>(spawn_calls_),
-            last_spawn_deferred_, last_spawn_);
+            last_spawn_deferred_, last_spawn_, meet_state_, meet_tries_);
         if (size <= 0 || static_cast<std::size_t>(size) >= sizeof(data)) return;
         auto used = static_cast<std::size_t>(size);
         for (std::size_t i = 0; i < poses.size(); ++i) {
@@ -1051,8 +1134,14 @@ private:
         }
     }
 
-    const fs::path control_, models_, status_, status_temp_;
+    const fs::path control_, models_, status_, status_temp_, meet_file_;
     const bool heap_ok_;
+    std::string meet_text_;
+    std::optional<Vec3> meet_target_;
+    const char* meet_state_ = "none";
+    Ms meet_seen_ = 0, meet_next_ = 0, meet_started_ = 0;
+    unsigned meet_tries_ = 0;
+    bool meet_natives_ = false;
     std::uint32_t build_ = 0;
     Mode requested_ = Mode::Off;
     bool ever_requested_ = false, ready_ = false, halted_ = false, seen_bytes_ = false;

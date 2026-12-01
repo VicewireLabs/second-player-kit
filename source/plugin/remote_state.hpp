@@ -81,4 +81,8 @@ struct ModelList {
 
 std::optional<ModelList> parse_models(std::string_view text);
 
+// The meeting point in remote_meet.txt: "x y z" in world metres. Both PCs carry the same point, so both
+// players end up standing together without either of them travelling.
+std::optional<Vec3> parse_point(std::string_view text);
+
 }  // namespace remote
