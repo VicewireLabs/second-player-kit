@@ -62,13 +62,22 @@ public:
     void accept(const Record& record, std::uint64_t now);
     std::optional<Pose> sample(std::uint64_t now) const;
     // Seat decisions use the last accepted record, never an interpolated flag.
-    const Record* latest() const { return count_ ? &samples_[count_ - 1] : nullptr; }
+    const Record* latest() const { return count_ ? &samples_[count_ - 1].record : nullptr; }
     Key key() const { return key_; }
 
 private:
+    std::optional<Pose> raw_sample(std::uint64_t now) const;
+    float correction_weight(std::uint64_t now) const;
+    void settle(const Vec3& previous, std::uint64_t now);
+    Vec3 correction_{};
+    std::uint64_t correction_at_ = 0;
     Key key_{};
     bool left_ = false;
-    std::array<Record, 8> samples_{};
+    struct Frame {
+        Record record{};
+        std::uint64_t motion_ms = 0; // Rendering only. Never authorizes a seat or extends a lifetime.
+    };
+    std::array<Frame, 8> samples_{};
     std::size_t count_ = 0;
 };
 

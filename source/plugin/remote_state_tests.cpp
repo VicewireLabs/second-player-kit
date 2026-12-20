@@ -93,6 +93,135 @@ void interpolation() {
     CHECK(track.sample(2075)->pos[0] == 170.5f);
 }
 
+void delayed_walking() {
+    // A 20 Hz sender moves steadily. Its next four records arrive together
+    // after the receiver has already extrapolated the first one by 100 ms.
+    Track track;
+    Record running{Kind::Pose, {7, 1}, 1000, 1, {{100, 200, 3}, {0, 6, 0}, 0, 0, 1000}};
+    track.accept(running, 1000);
+    auto last = track.sample(1200)->pos[1];
+    CHECK(std::abs(last - 200.6f) < 0.0001f);
+    for (std::uint32_t i = 1; i <= 4; ++i) {
+        running.seq = 1 + i;
+        running.received_ms = 1201;
+        running.pose.sender_ms = 1000 + 50 * i;
+        running.pose.pos[1] = 200.0f + 0.3f * i;
+        track.accept(running, 1201);
+        const auto rendered = track.sample(1201);
+        CHECK(rendered);
+        if (i == 1) std::cout << "Delayed frame Y: " << last << " -> " << rendered->pos[1] << '\n';
+        CHECK(rendered->pos[1] >= last - 0.0001f);
+        // At the prediction limit rebuffer one millisecond of the 201 ms gap.
+        CHECK(std::abs(rendered->pos[1] - 200.6f) < 0.0001f);
+        CHECK(track.latest()->received_ms == 1201 && track.latest()->seq == i + 1);
+        last = rendered->pos[1];
+    }
+    CHECK(std::abs(track.sample(1275)->pos[1] - 201.044f) < 0.0001f);
+    CHECK(!track.sample(1201 + kTimeoutMs));
+}
+
+void latency_step() {
+    Track track;
+    Record runner{Kind::Pose, {7, 1}, 1000, 1, {{100, 200, 3}, {0, 6, 0}, 0, 0, 1000}};
+    track.accept(runner, 1000);
+    auto previous = track.sample(1200)->pos[1];
+    for (std::uint32_t i = 1; i <= 24; ++i) {
+        runner.seq = 1 + i;
+        runner.pose.sender_ms = 1000 + i * 50;
+        runner.received_ms = 1200 + i * 50;
+        runner.pose.pos[1] = 200.f + 0.3f * i;
+        track.accept(runner, runner.received_ms);
+        for (unsigned dt = 0; dt < 50; ++dt) {
+            const auto position = track.sample(runner.received_ms + dt);
+            CHECK(position && position->vel[1] == 6.f);
+            CHECK(position->pos[1] >= previous - 0.0001f);
+            CHECK(position->pos[1] - previous < 0.007f);
+            previous = position->pos[1];
+        }
+    }
+    CHECK(track.sample(runner.received_ms + 201)->vel[1] == 0.f);
+    CHECK(track.sample(runner.received_ms + 201)->pos[1] <= runner.pose.pos[1] + 0.601f);
+}
+
+void late_stop() {
+    Track track;
+    Record moving{Kind::Pose, {7, 1}, 1000, 1, {{100, 200, 3}, {0, 6, 0}, 0, 0, 1000}};
+    track.accept(moving, 1000);
+    auto previous = track.sample(1200)->pos[1];
+    auto stopped = moving;
+    stopped.received_ms = 1201;
+    stopped.seq++;
+    stopped.pose.sender_ms += 50;
+    stopped.pose.vel = {};
+    stopped.pose.pos[1] = 200.15f;
+    track.accept(stopped, 1201);
+    CHECK(track.latest()->pose.pos == stopped.pose.pos);
+    for (unsigned dt = 0; dt <= 100; ++dt) {
+        if (dt == 50) {
+            // Unchanged heartbeats must not restart the correction.
+            stopped.received_ms += 50;
+            stopped.pose.sender_ms += 50;
+            ++stopped.seq;
+            track.accept(stopped, stopped.received_ms);
+        }
+        const auto p = track.sample(1201 + dt);
+        CHECK(p && p->vel == Vec3{});
+        CHECK(p->pos[1] <= previous + 0.0001f && previous - p->pos[1] < 0.005f);
+        previous = p->pos[1];
+    }
+    CHECK(previous == stopped.pose.pos[1]);
+}
+
+void clock_and_role_boundaries() {
+    Record a{Kind::Pose, {7, 1}, 1000, 1, {{100, 200, 3}, {0, 6, 0}, 0, 0, 1000}};
+    auto b = a;
+    b.seq = 2;
+    b.received_ms = 1200;
+    b.pose.pos[1] = 200.3f;
+    // Duplicate, backwards and implausibly large sender deltas must
+    // interpolate by local receipt time. They cannot change the lifetime.
+    for (auto sender : {1000u, 999u, 1251u, 0xffff'ffffu}) {
+        Track track;
+        b.pose.sender_ms = sender;
+        track.accept(a, 1000);
+        track.accept(b, 1200);
+        CHECK(std::abs(track.sample(1200)->pos[1] - 200.15f) < 0.0001f);
+        CHECK(track.sample(4199) && !track.sample(4200));
+    }
+    a.pose.sender_ms = 0xffff'fff0u;
+    b.pose.sender_ms = 34;
+    for (const auto seat : {0u, 1u, 2u}) {
+        Track track;
+        a.pose.flags = b.pose.flags = seat << 24;
+        track.accept(a, 1000);
+        track.accept(b, 1200);
+        const auto expected = seat == 0 ? 200.6f : 200.15f;
+        CHECK(std::abs(track.sample(1200)->pos[1] - expected) < 0.0001f);
+        CHECK(track.latest()->pose.pos == b.pose.pos && track.latest()->received_ms == 1200);
+    }
+
+    a.pose.flags = b.pose.flags = 0;
+    b.pose.vel = {};
+    for (int transition = 0; transition < 5; ++transition) {
+        Track track;
+        track.accept(a, 1000);
+        track.accept(b, 1200);
+        CHECK(track.sample(1200)->pos[1] > b.pose.pos[1]);
+        auto c = b;
+        c.seq++;
+        c.received_ms += 25;
+        c.pose.sender_ms += 25;
+        if (transition == 0) c.pose.flags = (1u << 24) | kPairedDriver;
+        if (transition == 1) c.pose.flags = (2u << 24) | kPairedPassenger;
+        if (transition == 2) c.key.generation++;
+        if (transition == 3) c.pose.pos[1] += 20;
+        if (transition == 4) c.received_ms += 251;
+        track.accept(c, c.received_ms);
+        const auto rendered = track.sample(c.received_ms);
+        CHECK(rendered && rendered->pos == c.pose.pos && rendered->flags == c.pose.flags);
+    }
+}
+
 void locomotion() {
     Track a, b;
     auto p = pose(1000, 1, 10);
@@ -243,9 +372,14 @@ void settings() {
 int main() {
     wire();
     interpolation();
+    delayed_walking();
+    latency_step();
+    late_stop();
+    clock_and_role_boundaries();
     locomotion();
     lifetimes();
     paired_confirmation();
     settings();
-    std::cout << "6 groups passed: mailbox, interpolation, locomotion, lifetimes, paired confirmation, settings\n";
+    std::cout << "10 groups passed: mailbox, interpolation, delayed walking, sustained delay, braking, "
+                 "clock and role boundaries, locomotion, lifetimes, paired confirmation, settings\n";
 }

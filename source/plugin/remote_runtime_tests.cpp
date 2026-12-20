@@ -40,6 +40,7 @@ struct MockPed {
     TaskResult task{};
     bool live = false;
     float blend = -1;
+    float north_position = 0;
 };
 std::array<MockPed, 32> peds;
 std::array<bool, peds.size() + 1> active_pins{};
@@ -263,6 +264,7 @@ std::uint64_t* call() {
     case hash("SET_ENTITY_COORDS"):
         CHECK(argc == 9 && mock_ped(ped) && mock_ped(ped)->live);
         CHECK(!same_ref(ped, front));
+        mock_ped(ped)->north_position = unpack_float(args[2] >> 32);
         if (replaying) check_circle(args[2], args[3]);
         else CHECK(args[3] == shvi_f2u(10.0f));
         CHECK(args[7] == 0 && args[8] == shvi_f2u(-1.0f));
@@ -472,7 +474,8 @@ public:
     }
 
     void record(std::size_t slot, remote::Kind kind, Key key, Ms tick, float x_offset = 0.0f,
-                std::uint32_t flags = 1, float north = 0.f, std::optional<std::uint32_t> sender = {}) {
+                std::uint32_t flags = 1, float north = 0.f, std::optional<std::uint32_t> sender = {},
+                float y = 200.0f) {
         auto* p = bytes.data() + remote::kHeaderBytes + remote::kRecordBytes * slot;
         std::memset(p, 0, remote::kRecordBytes);
         put(p, 0, static_cast<std::uint32_t>(kind));
@@ -483,7 +486,7 @@ public:
             put(p, 24, ++seq);
             put(p, 28, flags);
             put(p, 32, 102.0f + static_cast<float>(slot) + x_offset);
-            put(p, 36, 200.0f);
+            put(p, 36, y);
             put(p, 40, 10.0f);
             put(p, 48, north);
             put(p, 60, sender.value_or(static_cast<std::uint32_t>(tick)));
@@ -1232,6 +1235,65 @@ void test_front_seat(const shvi_api& api, const fs::path& dir) {
     std::cout << "Front seat ownership, occupancy, readback, stale pair, handoff and leave passed\n";
 }
 
+void test_jitter(const shvi_api& api, const fs::path& dir) {
+    load_mock(api, kXboxBuild);
+    std::ofstream(dir / "remote_models.txt") << "0x6B13B6B43F959856\n";
+    std::ofstream(dir / "remote.txt") << "on\n";
+    TestPublisher writer;
+    Runtime runtime(dir, true);
+    constexpr Key first{2, 1}, second{3, 2};
+    writer.record(0, remote::Kind::Pose, first, 1000);
+    writer.record(1, remote::Kind::Pose, second, 1000);
+    runtime.frame(1000);
+    complete(0, {10, 3});
+    runtime.frame(1050);
+    runtime.frame(1500);
+    complete(1, {11, 3});
+    runtime.frame(1550);
+    CHECK(starts == 2 && peds[0].live && peds[1].live);
+
+    // Peer A runs north. The receiver sees only the first and last
+    // updates of each delayed burst. Peer B walks south on a steady link.
+    const auto send = [&](bool burst, Ms received, std::uint32_t sent) {
+        const auto speed = burst ? 6.f : -2.f;
+        const auto y = 200.f + speed * static_cast<float>(sent - 2000) / 1000.f;
+        writer.record(burst ? 0 : 1, remote::Kind::Pose, burst ? first : second, received,
+                      0, 1, speed, sent, y);
+    };
+    const auto check_frame = [&](std::uint32_t now) {
+        const auto before = moves;
+        runtime.frame(now);
+        // The first frame and the end of prediction may hold a coordinate.
+        // Peer B continues through every burst without stalling.
+        if (now > 2100) CHECK(moves >= before + 1 && moves <= before + 2);
+        const auto seconds = static_cast<float>(now - 2100) / 1000.f;
+        // First peer can rebuffer at most 1 ms (6 mm) of the 201 ms gap.
+        const auto north = 200.f + 6.f * seconds;
+        CHECK(peds[0].north_position >= north - 0.0061f && peds[0].north_position <= north + 0.0001f);
+        CHECK(std::abs(peds[1].north_position - (200.f - 2.f * seconds)) < 0.001f);
+    };
+    for (std::uint32_t base = 2000; base < 3500; base += 250) {
+        send(true, base, base);
+        for (std::uint32_t dt = 0; dt <= 200; dt += 50) {
+            send(false, base + dt, base + dt);
+            if (base + dt >= 2100) check_frame(base + dt);
+            else runtime.frame(base + dt);
+        }
+        send(true, base + 201, base + 50);
+        check_frame(base + 201);
+        send(true, base + 202, base + 200);
+        check_frame(base + 202);
+        check_frame(base + 225);
+    }
+    // Both received the same last sender time. Expiry must use the
+    // different local arrival times, even with corrected presentation.
+    runtime.frame(3450 + remote::kTimeoutMs);
+    CHECK(peds[0].live && !peds[1].live);
+    runtime.frame(3452 + remote::kTimeoutMs);
+    CHECK(!peds[0].live && starts == 2 && deletes == 2 && pins == unpins);
+    std::cout << "Six delayed bursts, independent positions and per-peer expiry passed. Mock game calls only.\n";
+}
+
 void test_gaits(const shvi_api& api, const fs::path& dir) {
     gait_test = true;
     load_mock(api, kXboxBuild);
@@ -1439,6 +1501,10 @@ int wmain(int count, wchar_t** values) {
     CHECK(fs::create_directory(dir));
     if (count == 3 && std::wstring_view(values[1]) == L"--binary") {
         test_binary(api, dir, values[2]);
+        return 0;
+    }
+    if (count == 2 && std::wstring_view(values[1]) == L"--jitter") {
+        test_jitter(api, dir);
         return 0;
     }
     if (count == 2 && std::wstring_view(values[1]) == L"--gaits") {
