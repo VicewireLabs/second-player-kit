@@ -19,6 +19,8 @@ param(
     [switch]$PrepareOnly,
     # Validate inputs and required files without changing settings or starting anything.
     [switch]$CheckOnly,
+    # Use one plugin-owned replica per peer. Requires a local model allowlist.
+    [switch]$IndependentPeds,
     # Extra layer switches, for example @{ VICTORY_TEXTURE_ROOM_PERCENT = '60' }.
     [hashtable]$More = @{}
 )
@@ -78,6 +80,30 @@ if ((Get-FileHash -LiteralPath $natives -Algorithm SHA256).Hash -ne $want) {
 }
 if (Get-Process victory -ErrorAction SilentlyContinue) { throw 'A game is already running. Close it first.' }
 $meetFile = Join-Path $Game 'shvi\remote_meet.txt'
+$pluginMode = 'on ghost'
+$ghost = 'ghost = on'
+if ($IndependentPeds -and -not $PrepareOnly) {
+    $models = Join-Path $Game 'shvi\remote_models.txt'
+    $item = Get-Item -LiteralPath $models -Force -ErrorAction SilentlyContinue
+    if (-not $item -or $item.PSIsContainer -or $item.LinkType -or $item.Length -gt 4096) {
+        throw 'Independent players require a local shvi\remote_models.txt file of at most 4096 bytes.'
+    }
+    # Match the plugin's byte-oriented parser, including the case-sensitive prefix.
+    $keys = [Collections.Generic.HashSet[uint64]]::new()
+    $raw = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($models))
+    foreach ($row in $raw.Split("`n")) {
+        $entry = $row.Split('#')[0].Trim([char[]]" `t`r")
+        if (-not $entry) { continue }
+        if ($entry -cnotmatch '^0x[0-9a-fA-F]{16}$') { throw 'Invalid entry in remote_models.txt.' }
+        $key = [Convert]::ToUInt64($entry.Substring(2), 16)
+        if ($key -le [uint32]::MaxValue -or -not $keys.Add($key) -or $keys.Count -gt 8) {
+            throw 'Expected up to eight distinct full model keys in remote_models.txt.'
+        }
+    }
+    if (-not $keys.Count) { throw 'The remote_models.txt allowlist is empty.' }
+    $pluginMode = 'on'
+    $ghost = 'ghost = off'
+}
 
 # The config holds the room code: it is written beside this script and removed when the game ends.
 $config = Join-Path $root 'friend.cfg'
@@ -120,12 +146,12 @@ try {
         $stream = [IO.File]::Open($config, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
         $configCreated = $true
         try {
-            $lines = "relay = $Relay", "secret = $code", "name = $Name", 'mode = game', 'hz = 20', 'ghost = on', 'remote_peds = on'
+            $lines = "relay = $Relay", "secret = $code", "name = $Name", 'mode = game', 'hz = 20', $ghost, 'remote_peds = on'
             $data = [Text.UTF8Encoding]::new($false).GetBytes(($lines -join "`n") + "`n")
             $stream.Write($data, 0, $data.Length)
         } finally { $stream.Dispose(); $code = $null; $lines = $null; $data = $null }
         $changed += $switch
-        Set-Content -LiteralPath $switch -Value 'on ghost' -Encoding ascii
+        Set-Content -LiteralPath $switch -Value $pluginMode -Encoding ascii
         $changed += $meetFile
         if ($Meet) { Set-Content -LiteralPath $meetFile -Value $Meet -Encoding ascii }
         elseif ($null -ne $previous[$meetFile]) { Remove-Item -LiteralPath $meetFile -Force }

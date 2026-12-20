@@ -74,6 +74,12 @@ isolated tree, and runs launcher, plugin and synthetic network tests. The game
 is never started. Use `-CheckOnly` with Join.ps1 for local installation checks.
 The room code is only checked when a code file is supplied.
 
+For private replica tests, `-IndependentPeds` selects the plugin's per-peer
+mode and disables the single NPC ghost. It requires an existing local
+`shvi\remote_models.txt` allowlist. Use `-CheckOnly -IndependentPeds` to
+validate the file without starting a session. This checks syntax only.
+The plugin must still verify that the first model is available in the game.
+
 ### Private relay tests
 
 The release build produces `g6mp-relay.exe`. Supply a disposable room code through

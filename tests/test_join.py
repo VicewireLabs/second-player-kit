@@ -30,7 +30,12 @@ if ($PrepareOnly) {
     if (Test-Path "$base/friend.cfg") { throw 'Unexpected config during preparation' }
 } else {
     if (-not (Test-Path "$base/friend.cfg")) { throw 'Missing temporary config' }
-    if ((Get-Content (Join-Path (Split-Path $Exe) 'shvi/remote.txt') -Raw).Trim() -ne 'on ghost') { throw 'Missing plugin switch' }
+    $independent = Test-Path "$base/independent"
+    $expected = if ($independent) { 'on' } else { 'on ghost' }
+    $setting = if ($independent) { 'ghost = off' } else { 'ghost = on' }
+    $config = Get-Content "$base/friend.cfg"
+    if ($config -notcontains $setting -or $config -notcontains 'remote_peds = on') { throw 'Incorrect replica settings' }
+    if ((Get-Content (Join-Path (Split-Path $Exe) 'shvi/remote.txt') -Raw).Trim() -ne $expected) { throw 'Missing plugin switch' }
 }
 [IO.File]::WriteAllText("$base/invoked", "$PrepareOnly")
 if (Test-Path "$base/lock") {
@@ -93,6 +98,36 @@ try { & "$PSScriptRoot/Join.ps1" @options } catch { Write-Output $_.Exception.Me
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn(marker, result.stdout + result.stderr)
         self.assertFalse((self.game / "shvi/remote.txt").exists())
+
+    def test_independent_mode_requires_valid_local_models(self):
+        models = self.game / "shvi/remote_models.txt"
+        options = {"IndependentPeds": True, "CheckOnly": True}
+        key = "0x6B13B6B43F959856"
+        for raw in (None, b"", b"# empty", b"0x00000000ffffffff",
+                    (key + "\n" + key.lower()).encode(), b"0X1234567890abcdef",
+                    b" " * 4097, "\n".join(f"0x100000000000000{i}" for i in range(9)).encode()):
+            with self.subTest(size=len(raw) if raw else None):
+                if raw is not None:
+                    models.write_bytes(raw)
+                result = self.run_join(options)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("remote_models.txt", result.stdout)
+                self.assertFalse((self.root / "invoked").exists())
+                self.assertFalse((self.game / "shvi/remote.txt").exists())
+
+    def test_independent_mode_disables_single_ghost_and_restores_settings(self):
+        models = self.game / "shvi/remote_models.txt"
+        original = b"# permitted\r\n0x6B13B6B43F959856 # first\r\n0xf123456789abcdef\n"
+        models.write_bytes(original)
+        previous = self.game / "shvi/remote.txt"
+        previous.write_bytes(b"off")
+        (self.root / "independent").touch()
+        result = self.run_join({"IndependentPeds": True, "Game": "game"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue((self.root / "invoked").exists())
+        self.assertEqual(previous.read_bytes(), b"off")
+        self.assertEqual(models.read_bytes(), original)
+        self.assertFalse((self.root / "friend.cfg").exists())
 
     def test_existing_config_preserved(self):
         config = self.root / "friend.cfg"
