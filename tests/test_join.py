@@ -34,6 +34,10 @@ if ($PrepareOnly) {
     $expected = if ($independent) { 'on' } else { 'on ghost' }
     $setting = if ($independent) { 'ghost = off' } else { 'ghost = on' }
     $config = Get-Content "$base/friend.cfg"
+    $shared = Test-Path "$base/expect-car"
+    $options = @($config | Where-Object { $_ -like 'shared_car*' })
+    if ($shared -and ($options.Count -ne 1 -or $options[0] -cne 'shared_car = on')) { throw 'Missing seat controls' }
+    if (-not $shared -and $options.Count) { throw 'Unexpected seat controls' }
     if ($config -notcontains $setting -or $config -notcontains 'remote_peds = on') { throw 'Incorrect replica settings' }
     if ((Get-Content (Join-Path (Split-Path $Exe) 'shvi/remote.txt') -Raw).Trim() -ne $expected) { throw 'Missing plugin switch' }
 }
@@ -52,11 +56,15 @@ if (Test-Path "$base/fail") { throw 'Mock launcher failure' }
         args = {"Game": str(self.game), "CodeFile": str(self.root / "code.txt"),
                 "Relay": "example.invalid:47860"}
         args.update(options or {})
+        if args["Relay"] is None:
+            del args["Relay"]
         (self.root / "args.json").write_text(json.dumps(args), encoding="utf-8")
         wrapper = self.root / "run.ps1"
         wrapper.write_text('''
 $ErrorActionPreference = 'Stop'
 function Get-FileHash { param($LiteralPath, $Algorithm)
+    if ($LiteralPath.EndsWith('victory.exe')) { return @{ Hash = 'A' * 64 } }
+    if ($LiteralPath.EndsWith('vicewire_remote.asi')) { return @{ Hash = 'B' * 64 } }
     @{ Hash = '4cf36d398780c4bc669eb61cebbcdf2d92eb7c75423119fa1d4561264198f4f7' }
 }
 function Get-Process { param($Name, $ErrorAction) }
@@ -66,6 +74,43 @@ try { & "$PSScriptRoot/Join.ps1" @options } catch { Write-Output $_.Exception.Me
 ''', encoding="utf-8")
         return subprocess.run(["pwsh", "-NoProfile", "-File", str(wrapper)],
                               capture_output=True, text=True, timeout=20)
+
+    def test_shared_car_checks_pair_before_reading_code(self):
+        stamp = self.root / "shared-car.sha256"
+        good = "a" * 64 + " *victory.exe\n" + "b" * 64 + " *vicewire_remote.asi\n"
+        options = {"SharedCar": True, "CheckOnly": True, "CodeFile": "missing"}
+        for entry in (None, "", good.replace("a" * 64, "c" * 64),
+                      good.replace("b" * 64, "c" * 64), good + good):
+            with self.subTest(entry=entry):
+                if entry is not None:
+                    stamp.write_text(entry)
+                result = self.run_join(options)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("shared-car.sha256", result.stdout)
+                self.assertFalse((self.root / "invoked").exists())
+                self.assertFalse((self.root / "friend.cfg").exists())
+        stamp.write_text(good)
+        result = self.run_join(dict(options, CodeFile=""))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse((self.root / "invoked").exists())
+
+    def test_shared_car_is_explicit_and_temporary(self):
+        (self.root / "shared-car.sha256").write_text(
+            "a" * 64 + " *victory.exe\n" + "b" * 64 + " *vicewire_remote.asi\n")
+        (self.root / "expect-car").touch()
+        for extra in ({"PrepareOnly": True}, {"Relay": None}):
+            result = self.run_join({"SharedCar": True, **extra})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("explicit -Relay", result.stdout)
+            self.assertFalse((self.root / "invoked").exists())
+        for fail in (False, True):
+            if fail:
+                (self.root / "fail").touch()
+            result = self.run_join({"SharedCar": True})
+            self.assertEqual(result.returncode, int(fail), result.stdout + result.stderr)
+            self.assertNotIn("test-only-room", result.stdout + result.stderr)
+            self.assertFalse((self.root / "friend.cfg").exists())
+            self.assertFalse((self.game / "shvi/remote.txt").exists())
 
     def test_check_only_is_non_mutating(self):
         result = self.run_join({"CheckOnly": True})

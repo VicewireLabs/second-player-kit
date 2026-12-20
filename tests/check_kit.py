@@ -115,6 +115,12 @@ def main():
     run(cmake, "--build", plugin, "--config", "Release")
     run(ctest, "--test-dir", plugin, "-C", "Release", "--no-tests=error", "--output-on-failure")
     verify_rust(fox, out)
+    client = out / "rust/release/victory.exe"
+    replica = out / "plugin/shvi/plugins/vicewire_remote.asi"
+    manifest = f"{digest(client)} *{client.name}\n{digest(replica)} *{replica.name}\n"
+    with tempfile.NamedTemporaryFile(dir=out, mode="w", encoding="ascii", delete=False) as stamp:
+        stamp.write(manifest)
+    Path(stamp.name).replace(out / "shared-car.sha256")
     for artifact in ("vicewire-host-check.exe", "rust/release/victory.exe", "rust/release/g6mp-relay.exe",
                      "plugin/shvi/plugins/vicewire_remote.asi"):
         print(digest(out / artifact), artifact)

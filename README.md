@@ -87,8 +87,20 @@ The release build produces `g6mp-relay.exe`. Supply a disposable room code throu
 for loopback tests. This prototype is for trusted networks. Keep it off the public
 internet. The nine-participant limit comes from mailbox capacity.
 
-For seat arbitration tests, use `--shared-car` on the relay and `shared_car = on`
-in each rebuilt client's private configuration. After the first assignment in
+For seat arbitration tests use `--shared-car` on the rebuilt relay. On each
+PC, work in a separate copy of the runtime. Use the build output's
+`rust/release/victory.exe` as `target/release/victory.exe` in that copy,
+put `shared-car.sha256` beside `Join.ps1`, and use the matching
+`plugin/shvi/plugins/vicewire_remote.asi` in the isolated test installation.
+Keep your original files. The two checksums catch mixed builds.
+
+Use `-SharedCar -Relay 127.0.0.1:47860 -CheckOnly` with the usual game
+path for a local preflight. The check runs before any room code prompt.
+For a private two-PC session use the host's private address. Omitting
+`-CheckOnly` starts the game and enables `shared_car = on` in the temporary
+configuration. The default launcher settings stay unchanged.
+
+After the first assignment in
 the client log, put `1 driver` or `1 passenger` in `g6mp-seat.txt` beside that
 client's configuration. Use a higher number for each subsequent command, such as
 `2 switch` or `3 exit`. Each client needs a separate directory. Commands left

@@ -21,6 +21,8 @@ param(
     [switch]$CheckOnly,
     # Use one plugin-owned replica per peer. Requires a local model allowlist.
     [switch]$IndependentPeds,
+    # Test seat commands with a rebuilt client, matching plugin and dedicated relay.
+    [switch]$SharedCar,
     # Extra layer switches, for example @{ VICTORY_TEXTURE_ROOM_PERCENT = '60' }.
     [hashtable]$More = @{}
 )
@@ -35,6 +37,9 @@ function Assert-ConfigValue([string]$Value, [string]$Label) {
     }
 }
 Assert-ConfigValue $Name 'player name'
+if ($SharedCar -and ($PrepareOnly -or -not $PSBoundParameters.ContainsKey('Relay'))) {
+    throw 'SharedCar requires an explicit -Relay for a private room and cannot be used with -PrepareOnly.'
+}
 if ([Text.Encoding]::UTF8.GetByteCount($Name) -gt 32) { throw 'Player name exceeds 32 UTF-8 bytes.' }
 Assert-ConfigValue $Relay 'relay'
 if ($Relay -notmatch '^(?<host>\[[0-9A-Fa-f:%.]+\]|[A-Za-z0-9.-]+):(?<port>[0-9]{1,5})$') { throw 'Invalid relay host:port.' }
@@ -79,6 +84,21 @@ if ((Get-FileHash -LiteralPath $natives -Algorithm SHA256).Hash -ne $want) {
     throw "The native table $natives is not the kit's. Back it up and copy the kit's shvi\natives\1794606036.json over it."
 }
 if (Get-Process victory -ErrorAction SilentlyContinue) { throw 'A game is already running. Close it first.' }
+if ($SharedCar) {
+    # The older bundled client rejects the shared_car option. Match both
+    # fixed paths to the same local test build before prompting for a code.
+    $pair = Join-Path $root 'shared-car.sha256'
+    $stamp = Get-Item -LiteralPath $pair -Force -ErrorAction SilentlyContinue
+    if (-not $stamp -or $stamp.PSIsContainer -or $stamp.LinkType -or $stamp.Length -gt 256) {
+        throw 'SharedCar needs shared-car.sha256 from a successful kit build beside Join.ps1.'
+    }
+    $lines = [IO.File]::ReadAllLines($pair)
+    if ($lines.Count -ne 2 -or
+        $lines[0] -ne "$((Get-FileHash -LiteralPath $victory -Algorithm SHA256).Hash) *victory.exe" -or
+        $lines[1] -ne "$((Get-FileHash -LiteralPath $plugin -Algorithm SHA256).Hash) *vicewire_remote.asi") {
+        throw 'Client and plugin must match shared-car.sha256 from the same kit build.'
+    }
+}
 $meetFile = Join-Path $Game 'shvi\remote_meet.txt'
 $pluginMode = 'on ghost'
 $ghost = 'ghost = on'
@@ -147,6 +167,7 @@ try {
         $configCreated = $true
         try {
             $lines = "relay = $Relay", "secret = $code", "name = $Name", 'mode = game', 'hz = 20', $ghost, 'remote_peds = on'
+            if ($SharedCar) { $lines += 'shared_car = on' }
             $data = [Text.UTF8Encoding]::new($false).GetBytes(($lines -join "`n") + "`n")
             $stream.Write($data, 0, $data.Length)
         } finally { $stream.Dispose(); $code = $null; $lines = $null; $data = $null }
