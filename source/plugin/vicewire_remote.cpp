@@ -432,6 +432,9 @@ private:
             const auto& record = (*snapshot)[i];
             // The writer can publish after this frame sampled GetTickCount64.
             if (record.received_ms > now && record.received_ms - now <= 250) seen_bytes_ = false;
+            // Slots belong to the current snapshot. Empty or reassigned slots must
+            // retire their former track even when its pose has not timed out.
+            if (record.kind == remote::Kind::Empty || record.key != tracks_[i].key()) tracks_[i] = {};
             tracks_[i].accept(record, now);
         }
     }
@@ -1096,8 +1099,9 @@ private:
         for (std::size_t i = 0; i < poses.size(); ++i) {
             if (!poses[i]) continue;
             const auto key = tracks_[i].key();
-            const int line = std::snprintf(data + used, sizeof(data) - used, "peer_%zu=%u,%llu\n", i,
-                                           key.peer, static_cast<unsigned long long>(key.generation));
+            const int line = std::snprintf(data + used, sizeof(data) - used,
+                "peer_%zu=%u,%llu\nmotion_%zu=%s\n", i, key.peer,
+                static_cast<unsigned long long>(key.generation), i, remote::motion_name(*poses[i]));
             if (line <= 0 || static_cast<std::size_t>(line) >= sizeof(data) - used) return;
             used += static_cast<std::size_t>(line);
             const auto& wait = replicas_[i].spawn_wait;

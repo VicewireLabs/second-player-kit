@@ -33,6 +33,10 @@ struct Pose {
     std::uint32_t sender_ms = 0;
 };
 
+// A locomotion hint for each interpolated peer. No game animation IDs cross
+// the wire, and two seats are discrete states rather than a blended pose.
+const char* motion_name(const Pose& pose);
+
 struct Record {
     Kind kind = Kind::Empty;
     Key key{};

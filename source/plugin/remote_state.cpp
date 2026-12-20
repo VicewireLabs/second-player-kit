@@ -92,6 +92,13 @@ std::optional<Snapshot> decode(std::span<const std::uint8_t> bytes) {
     for (std::size_t i = 0; i < kSlots; ++i) {
         const auto record = decode_record(bytes.subspan(kHeaderBytes + i * kRecordBytes, kRecordBytes));
         if (!record) return std::nullopt;
+        if (record->kind == Kind::Pose) {
+            for (std::size_t previous = 0; previous < i; ++previous) {
+                if (result[previous].kind == Kind::Pose && result[previous].key.peer == record->key.peer) {
+                    return std::nullopt;
+                }
+            }
+        }
         result[i] = *record;
     }
     return result;
@@ -112,6 +119,18 @@ float engine_heading(float radians) {
     return wrapped < 0 ? wrapped + kFullTurn : wrapped;
 }
 
+static std::uint32_t seat(const Pose& pose) {
+    return (pose.flags >> 24) & 7u;
+}
+
+const char* motion_name(const Pose& pose) {
+    if (seat(pose) == 1) return "driver";
+    if (seat(pose) == 2) return "passenger";
+    const auto speed = std::hypot(pose.vel[0], pose.vel[1]);
+    if (speed < 0.3f) return "idle";
+    return speed < 3.0f ? "walk" : "run";
+}
+
 void Track::accept(const Record& r, std::uint64_t now) {
     if (r.kind == Kind::Empty || r.received_ms > now || r.key.generation < key_.generation) return;
     if (r.kind == Kind::Pose && now - r.received_ms >= kTimeoutMs) return;
@@ -129,7 +148,8 @@ void Track::accept(const Record& r, std::uint64_t now) {
     if (count_) {
         const auto& last = samples_[count_ - 1];
         if (!newer(r.seq, last.seq) || r.received_ms < last.received_ms) return;
-        if (distance_squared(r.pose.pos, last.pose.pos) > kTeleportSquared || r.received_ms - last.received_ms > kMaxGapMs) {
+        if (seat(r.pose) != seat(last.pose) || distance_squared(r.pose.pos, last.pose.pos) > kTeleportSquared
+            || r.received_ms - last.received_ms > kMaxGapMs) {
             count_ = 0;
         } else if (r.received_ms == last.received_ms) {
             samples_[count_ - 1] = r;
@@ -155,6 +175,7 @@ std::optional<Pose> Track::sample(std::uint64_t now) const {
     auto pose = last.pose;
     const float dt = static_cast<float>(std::min(time - last.received_ms, kExtrapolateMs)) / 1000.0f;
     for (std::size_t i = 0; i < 3; ++i) pose.pos[i] += pose.vel[i] * dt;
+    if (time - last.received_ms > kExtrapolateMs) pose.vel = {};
     return plausible_position(pose.pos) ? pose : last.pose;
 }
 
