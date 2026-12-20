@@ -31,6 +31,17 @@ int wrapper_result = SHVI_OK;
 bool wrapper_returns_task = true;
 bool unpin_not_ready = false;
 bool model_resident = true;
+bool replaying = false;
+float unpack_float(std::uint64_t cell) {
+    return std::bit_cast<float>(static_cast<std::uint32_t>(cell));
+}
+
+void check_circle(std::uint64_t xy, std::uint64_t z) {
+    const auto x = unpack_float(xy);
+    const auto y = unpack_float(xy >> 32);
+    CHECK(std::abs(std::hypot(x + 2755.0f, y + 2915.0f) - 5.0f) < 0.3f);
+    CHECK(unpack_float(z) == 12.0f);
+}
 std::uint32_t tick_owner = 42;
 std::vector<std::string> spawn_log;
 unsigned wrapper_calls = 0, starts = 0, pins = 0, unpins = 0, moves = 0, deletes = 0, native_calls = 0;
@@ -93,6 +104,11 @@ std::uint64_t* call() {
         break;
     case hash("GET_ENTITY_COORDS"):
         CHECK(argc == 3 && same_ref(ped, kLocal));
+        if (replaying) {
+            ret[0] = shvi_f2u(-2755.f) | (shvi_f2u(-2915.f) << 32);
+            ret[1] = shvi_f2u(12.f);
+            break;
+        }
         ret[0] = shvi_f2u(101.0f) | (shvi_f2u(200.0f) << 32);
         ret[1] = shvi_f2u(10.0f);
         break;
@@ -102,7 +118,9 @@ std::uint64_t* call() {
         break;
     case hash("SET_ENTITY_COORDS"):
         CHECK(argc == 9 && mock_ped(ped) && mock_ped(ped)->live);
-        CHECK(args[3] == shvi_f2u(10.0f) && args[7] == 0 && args[8] == shvi_f2u(-1.0f));
+        if (replaying) check_circle(args[2], args[3]);
+        else CHECK(args[3] == shvi_f2u(10.0f));
+        CHECK(args[7] == 0 && args[8] == shvi_f2u(-1.0f));
         ++moves;
         break;
     case hash("SET_ENTITY_HEADING"):
@@ -155,9 +173,14 @@ shvi_api mock_api() {
                                   std::uint32_t count, std::uint64_t* out, std::uint32_t out_count) {
         CHECK(program == kNativeProgram && offset == kCreatePed && count == 13 && out_count == 1);
         CHECK(cells[0] == kModel && starts < peds.size());
-        const auto y = shvi_f2u(200.0f) << 32;
-        CHECK(cells[1] == (shvi_f2u(102.0f) | y) || cells[1] == (shvi_f2u(103.0f) | y));
-        CHECK(cells[2] == shvi_f2u(10.0f) && cells[3] == shvi_f2u(0.0f));
+        if (replaying) {
+            check_circle(cells[1], cells[2]);
+            CHECK(std::isfinite(unpack_float(cells[3])));
+        } else {
+            const auto y = shvi_f2u(200.0f) << 32;
+            CHECK(cells[1] == (shvi_f2u(102.0f) | y) || cells[1] == (shvi_f2u(103.0f) | y));
+            CHECK(cells[2] == shvi_f2u(10.0f) && cells[3] == shvi_f2u(0.0f));
+        }
         for (std::size_t i = 4; i < count; ++i) CHECK(cells[i] == ((i == 6 || i == 10) ? 1u : 0u));
         ++wrapper_calls;
         if (wrapper_result != SHVI_OK || !wrapper_returns_task) return wrapper_result;
@@ -300,8 +323,12 @@ public:
             put(p, 36, 200.0f);
             put(p, 40, 10.0f);
         }
+        publish(bytes);
+    }
+
+    void publish(const remote::Bytes& sample) {
         CHECK(WaitForSingleObject(lock, 0) == WAIT_OBJECT_0);
-        std::memcpy(view, bytes.data(), bytes.size());
+        std::memcpy(view, sample.data(), sample.size());
         CHECK(ReleaseMutex(lock));
     }
 
@@ -706,10 +733,82 @@ void test_slot_reuse(const fs::path& dir) {
     wrapper_result = saved_result;
 }
 
-int main() {
+// Replay only the synthetic loopback fixture produced by the Rust workers.
+// The copied bytes go through the actual Windows mapping and script tick.
+void replay_worker(const shvi_api& api, const fs::path& dir, const fs::path& file) {
+    replaying = true;
+    load_mock(api, kXboxBuild);
+    std::ofstream(dir / "remote.txt") << "on\n";
+    std::ofstream(dir / "remote_models.txt") << "0x6B13B6B43F959856\n";
+    TestPublisher writer;
+    Runtime runtime(dir, true);
+    std::ifstream stream(file, std::ios::binary);
+    CHECK(stream);
+    remote::Bytes bytes;
+    Ms now = 0;
+    unsigned frames = 0;
+    const bool first_driver = file.filename() == "driver.vwr";
+    bool paired = false, swapped = false, cleared = false, resumed = false;
+    std::uint64_t initial_generation = 0;
+    while (stream.read(reinterpret_cast<char*>(bytes.data()), bytes.size())) {
+        ++frames;
+        const auto snapshot = remote::decode(bytes);
+        CHECK(snapshot);
+        const remote::Record* live = nullptr;
+        for (const auto& r : *snapshot) {
+            now = std::max(now, r.received_ms);
+            if (r.kind != remote::Kind::Pose) continue;
+            CHECK(!live);
+            live = &r;
+        }
+        if (!now) continue;
+        writer.publish(bytes);
+        const auto before = starts;
+        runtime.frame(now);
+        if (starts > before) {
+            complete(before, {10 + before, 3});
+            runtime.frame(now);
+        }
+        if (!live) {
+            if (swapped) {
+                CHECK(deletes >= 1);
+                cleared = true;
+            }
+            continue;
+        }
+        const auto generation = live->key.generation;
+        if (!initial_generation) initial_generation = generation;
+        const auto epoch = (live->pose.flags >> 8) & 0xffffu;
+        const std::string_view role = remote::motion_name(live->pose);
+        if (epoch == 2) {
+            CHECK(role == (first_driver ? "passenger" : "driver"));
+            paired = true;
+        } else if (epoch == 3) {
+            CHECK(paired && role == (first_driver ? "driver" : "passenger"));
+            swapped = true;
+        } else if (cleared && epoch == 0 && role == "walk") {
+            CHECK(generation > initial_generation && starts == 2);
+            resumed = true;
+        }
+    }
+    CHECK(stream.eof() && stream.gcount() == 0);
+    runtime.frame(now + remote::kTimeoutMs + 1);
+    CHECK(paired && swapped && cleared && resumed);
+    CHECK(starts == 2 && deletes == 2 && moves > 2 && pins == unpins);
+    CHECK(status_at(dir).find("peers=0\n") != std::string::npos);
+    std::cout << frames << " Windows snapshots passed through the plugin, "
+              << moves << " mock placements, two balanced replica lifetimes\n";
+}
+
+int wmain(int count, wchar_t** values) {
     const auto api = mock_api();
     const auto dir = fs::current_path() / (L"mock-shvi-" + std::to_wstring(GetCurrentProcessId()));
     CHECK(fs::create_directory(dir));
+    if (count == 2) {
+        replay_worker(api, dir, values[1]);
+        return 0;
+    }
+    CHECK(count == 1);
     auto missing_build = api;
     missing_build.game_build = nullptr;
     CHECK(shvi_plugin_load(&missing_build) == SHVI_E_UNSUPPORTED);

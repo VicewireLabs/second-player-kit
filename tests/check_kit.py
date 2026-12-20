@@ -16,7 +16,7 @@ KIT = Path(__file__).resolve().parents[1]
 BASE = "297f58aee64f5141e6601909702ffeaf264565fc"
 PATCHES = [
     ("foxhound-mp.patch", "4eb26df2626cb905f112f2b0ba4bf304290a351f"),
-    ("foxhound-session.patch", "fdbd77153fd0575c7756118930214fbffa9c79c5"),
+    ("foxhound-session.patch", "65b891630391a6a74876509a2a58f987cca97195"),
 ]
 REQUIRED = {
     "runtime/Join.ps1", "runtime/scripts/play-foxhound.ps1",
@@ -75,7 +75,11 @@ def verify_rust(fox, out):
         flags = ["--locked", "--offline"]
         run("cargo", "clippy", *flags, *crates, "--all-targets", "--", "-D", "warnings",
             cwd=source, env=env)
-        run("cargo", "test", *flags, *crates, cwd=source, env=env)
+        run("cargo", "test", *flags, *crates, cwd=source,
+            env=dict(env, G6MP_TEST_REPLAY_DIR=scratch))
+        replay = out / "plugin/Release/remote_runtime_tests.exe"
+        for role in ("driver", "passenger"):
+            run(replay, Path(scratch) / (role + ".vwr"), cwd=scratch)
         run("cargo", "build", "--release", *flags, "--features", "victory/mp",
             "-p", "victory", "-p", "g6mp-relay", "--jobs", "6", cwd=source, env=env)
 

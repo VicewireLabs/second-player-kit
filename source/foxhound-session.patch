@@ -91,15 +91,15 @@ index 8458152..692246b 100644
          let c = parse("relay=a:1\nsecret=x\nghost=on\nremote_peds=on").unwrap();
          assert!(c.remote_peds && c.uses_npc_ghost());
 diff --git a/crates/g6mp-client/src/mailbox/windows.rs b/crates/g6mp-client/src/mailbox/windows.rs
-index 97bea64..3698cf4 100644
+index 97bea64..2970199 100644
 --- a/crates/g6mp-client/src/mailbox/windows.rs
 +++ b/crates/g6mp-client/src/mailbox/windows.rs
-@@ -115,6 +115,27 @@ pub struct Publisher {
+@@ -115,6 +115,28 @@ pub struct Publisher {
  }
  
  impl Publisher {
 +    #[cfg(test)]
-+    pub(crate) fn published_pose(&self) -> Option<(u32, u64, u32, [f32; 3])> {
++    pub(crate) fn published_pose(&self, capture: impl FnOnce(&[u8])) -> Option<(u32, u64, u32, [f32; 3])> {
 +        use windows_sys::Win32::System::Memory::{FILE_MAP_READ, OpenFileMappingW};
 +        // The sole writer is the current network thread. Read the actual
 +        // published bytes, not the in-memory peers waiting to be flushed.
@@ -111,6 +111,7 @@ index 97bea64..3698cf4 100644
 +        unsafe { copy_nonoverlapping(view.Value.cast::<u8>(), bytes.as_mut_ptr(), BYTE_LEN) };
 +        assert_eq!(unsafe { UnmapViewOfFile(view) }, 1);
 +        assert_eq!(&bytes[..4], b"VWRM");
++        capture(&bytes);
 +        let read = |s: &[u8]| u32::from_le_bytes(s.try_into().unwrap());
 +        let mut live = bytes[super::HEADER..].chunks_exact(super::RECORD).filter(|s| read(&s[..4]) == 1);
 +        let pose = live.next()?;
@@ -416,10 +417,10 @@ index 7b676d7..8a8dade 100644
 +mod loopback;
 diff --git a/crates/g6mp-client/src/win/loopback.rs b/crates/g6mp-client/src/win/loopback.rs
 new file mode 100644
-index 0000000..b1cc118
+index 0000000..e9ed6ec
 --- /dev/null
 +++ b/crates/g6mp-client/src/win/loopback.rs
-@@ -0,0 +1,174 @@
+@@ -0,0 +1,191 @@
 +//! Two independent Windows workers with synthetic input. No game is loaded.
 +use super::*;
 +use g6mp_proto::ride::{DRIVER, PASSENGER};
@@ -448,6 +449,13 @@ index 0000000..b1cc118
 +    let mut cleared = false;
 +    let mut previous = None;
 +    let drive = std::env::var("G6MP_TEST_ROLE").unwrap() == "driver";
++    // Only synthetic test data. The kit can replay each side through the
++    // C++ plugin without accessing any other process or a game installation.
++    let mut replay = std::env::var_os("G6MP_TEST_REPLAY_DIR").map(|dir| {
++        let file = if drive { "driver.vwr" } else { "passenger.vwr" };
++        std::fs::File::create_new(Path::new(&dir).join(file)).unwrap()
++    });
++    let mut captured = Vec::new();
 +    let mut assigned = false;
 +    let mut swapped = false;
 +    let mut reset = false;
@@ -475,7 +483,17 @@ index 0000000..b1cc118
 +                Some((0, 0)) if swapped => reset = true,
 +                _ => {}
 +            }
-+            let sample = publisher.expect("missing native mailbox").published_pose();
++            let sample = publisher
++                .expect("missing native mailbox")
++                .published_pose(|bytes| {
++                    if let Some(file) = &mut replay
++                        && bytes != captured
++                    {
++                        file.write_all(bytes).unwrap();
++                        captured.clear();
++                        captured.extend_from_slice(bytes);
++                    }
++                });
 +            if let Some((peer, generation, seq, pos)) = sample {
 +                let initial = *first.get_or_insert(generation);
 +                let phase = usize::from(generation > initial);
