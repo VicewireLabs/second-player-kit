@@ -1,0 +1,166 @@
+"""Launcher safety checks using only placeholders and a harmless script stub."""
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class JoinTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="vicewire-join-test-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.game = self.root / "game"
+        for rel in ("scripts/play-foxhound.ps1", "target/release/victory.exe",
+                    "game/game_scarlett_master.exe", "game/shvi/shvi_core.dll",
+                    "game/shvi/plugins/vicewire_remote.asi", "game/shvi/natives/1794606036.json"):
+            path = self.root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"placeholder")
+        shutil.copyfile(ROOT / "runtime/Join.ps1", self.root / "Join.ps1")
+        (self.root / "code.txt").write_text("test-only-room", encoding="utf-8")
+        (self.root / "scripts/play-foxhound.ps1").write_text('''
+param($Exe, $Dlss, $More, [switch]$SeriesS, [switch]$FrameGen, [switch]$PrepareOnly)
+$base = Split-Path $PSScriptRoot -Parent
+if ($PrepareOnly) {
+    if (Test-Path "$base/friend.cfg") { throw 'Unexpected config during preparation' }
+} else {
+    if (-not (Test-Path "$base/friend.cfg")) { throw 'Missing temporary config' }
+    if ((Get-Content (Join-Path (Split-Path $Exe) 'shvi/remote.txt') -Raw).Trim() -ne 'on ghost') { throw 'Missing plugin switch' }
+}
+[IO.File]::WriteAllText("$base/invoked", "$PrepareOnly")
+if (Test-Path "$base/lock") {
+    $global:held = [IO.File]::Open("$base/game/shvi/remote.txt", 'Open', 'ReadWrite', 'None')
+}
+if (Test-Path "$base/fail") { throw 'Mock launcher failure' }
+''', encoding="utf-8")
+
+    def snapshot(self):
+        return {str(p.relative_to(self.root)): p.read_bytes()
+                for p in self.root.rglob("*") if p.is_file()}
+
+    def run_join(self, options=None):
+        args = {"Game": str(self.game), "CodeFile": str(self.root / "code.txt"),
+                "Relay": "example.invalid:47860"}
+        args.update(options or {})
+        (self.root / "args.json").write_text(json.dumps(args), encoding="utf-8")
+        wrapper = self.root / "run.ps1"
+        wrapper.write_text('''
+$ErrorActionPreference = 'Stop'
+function Get-FileHash { param($LiteralPath, $Algorithm)
+    @{ Hash = '4cf36d398780c4bc669eb61cebbcdf2d92eb7c75423119fa1d4561264198f4f7' }
+}
+function Get-Process { param($Name, $ErrorAction) }
+$options = Get-Content "$PSScriptRoot/args.json" -Raw | ConvertFrom-Json -AsHashtable
+Set-Location -LiteralPath $PSScriptRoot
+try { & "$PSScriptRoot/Join.ps1" @options } catch { Write-Output $_.Exception.Message; exit 1 }
+''', encoding="utf-8")
+        return subprocess.run(["pwsh", "-NoProfile", "-File", str(wrapper)],
+                              capture_output=True, text=True, timeout=20)
+
+    def test_check_only_is_non_mutating(self):
+        result = self.run_join({"CheckOnly": True})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse((self.root / "invoked").exists())
+        self.assertFalse((self.root / "friend.cfg").exists())
+        self.assertFalse((self.game / "shvi/remote.txt").exists())
+        before = self.snapshot()
+        result = self.run_join({"CheckOnly": True})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_invalid_values_leave_settings_untouched(self):
+        for options in ({"Name": "injected\nmode=circle"}, {"Name": "a#b"},
+                        {"Name": "界" * 11}, {"Relay": "host:0"},
+                        {"Relay": "host:65536"}, {"Relay": "bad host:8"},
+                        {"Meet": "NaN 20 3"}, {"Meet": "20000 20 3"},
+                        {"Meet": "0 0 3"}, {"Meet": "10 20 3\nmode=on"}):
+            with self.subTest(options=options):
+                result = self.run_join(options)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse((self.root / "friend.cfg").exists())
+                self.assertFalse((self.root / "invoked").exists())
+                self.assertFalse((self.game / "shvi/remote.txt").exists())
+
+    def test_room_code_injection_rejected_without_echo(self):
+        marker = "private-test-marker"
+        (self.root / "code.txt").write_text(marker + "\nmode=circle")
+        result = self.run_join()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn(marker, result.stdout + result.stderr)
+        self.assertFalse((self.game / "shvi/remote.txt").exists())
+
+    def test_existing_config_preserved(self):
+        config = self.root / "friend.cfg"
+        config.write_bytes(b"existing bytes\x00")
+        result = self.run_join()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(config.read_bytes(), b"existing bytes\x00")
+        self.assertFalse((self.game / "shvi/remote.txt").exists())
+
+    def test_success_and_failure_restore_settings(self):
+        switch = self.game / "shvi/remote.txt"
+        meet = self.game / "shvi/remote_meet.txt"
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                switch.write_bytes(b"off\r\n")
+                meet.write_bytes(b"10 20 3\r\n")
+                if fail:
+                    (self.root / "fail").touch()
+                result = self.run_join({"Meet": ""})
+                self.assertEqual(result.returncode, int(fail), result.stdout + result.stderr)
+                self.assertEqual(switch.read_bytes(), b"off\r\n")
+                self.assertEqual(meet.read_bytes(), b"10 20 3\r\n")
+                self.assertFalse((self.root / "friend.cfg").exists())
+
+    def test_relative_game_path_and_preflight_without_code(self):
+        switch = self.game / "shvi/remote.txt"
+        switch.write_bytes(b"off\r\n")
+        result = self.run_join({"Game": "game", "CheckOnly": True, "CodeFile": ""})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Room code skipped", result.stdout)
+        self.assertFalse((self.root / "invoked").exists())
+        result = self.run_join({"Game": "game"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(switch.read_bytes(), b"off\r\n")
+
+    def test_locked_switch_does_not_prevent_meeting_restore(self):
+        (self.game / "shvi/remote.txt").write_bytes(b"off")
+        meet = self.game / "shvi/remote_meet.txt"
+        meet.write_bytes(b"10 20 3")
+        (self.root / "lock").touch()
+        result = self.run_join()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Could not restore plugin settings (remote.txt)", result.stdout)
+        self.assertFalse((self.root / "friend.cfg").exists())
+        self.assertEqual(meet.read_bytes(), b"10 20 3")
+
+    def test_absent_settings_remain_absent(self):
+        result = self.run_join()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for rel in ("shvi/remote.txt", "shvi/remote_meet.txt"):
+            self.assertFalse((self.game / rel).exists())
+
+    def test_empty_settings_are_restored_as_files(self):
+        paths = [self.game / rel for rel in ("shvi/remote.txt", "shvi/remote_meet.txt")]
+        for path in paths:
+            path.touch()
+        result = self.run_join()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for path in paths:
+            self.assertEqual(path.read_bytes(), b"")
+
+    def test_prepare_only_needs_no_code_or_multiplayer_writes(self):
+        result = self.run_join({"PrepareOnly": True, "CodeFile": "missing"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.root / "invoked").read_text(), "True")
+        self.assertFalse((self.root / "friend.cfg").exists())
+        self.assertFalse((self.game / "shvi/remote.txt").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -17,11 +17,51 @@ param(
     [switch]$FrameGen,
     [switch]$SeriesX,
     [switch]$PrepareOnly,
+    # Validate inputs and required files without changing settings or starting anything.
+    [switch]$CheckOnly,
     # Extra layer switches, for example @{ VICTORY_TEXTURE_ROOM_PERCENT = '60' }.
     [hashtable]$More = @{}
 )
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
+$Game = (Resolve-Path -LiteralPath $Game -ErrorAction Stop).ProviderPath
+# The client trims values and treats # as a comment. Reject values it would
+# reinterpret, and keep names within the protocol's 32 UTF-8 bytes.
+function Assert-ConfigValue([string]$Value, [string]$Label) {
+    if ([string]::IsNullOrWhiteSpace($Value) -or $Value -ne $Value.Trim() -or $Value -match '[\p{Cc}\p{Cf}#]') {
+        throw "Invalid $Label. Use a nonempty single line without control characters or comments."
+    }
+}
+Assert-ConfigValue $Name 'player name'
+if ([Text.Encoding]::UTF8.GetByteCount($Name) -gt 32) { throw 'Player name exceeds 32 UTF-8 bytes.' }
+Assert-ConfigValue $Relay 'relay'
+if ($Relay -notmatch '^(?<host>\[[0-9A-Fa-f:%.]+\]|[A-Za-z0-9.-]+):(?<port>[0-9]{1,5})$') { throw 'Invalid relay host:port.' }
+$relayHost = $Matches.host
+$relayPort = [int]$Matches.port
+if ($relayPort -lt 1 -or $relayPort -gt 65535) { throw 'Invalid relay port.' }
+if ($relayHost.StartsWith('[')) {
+    $ip = $null
+    if (-not [Net.IPAddress]::TryParse($relayHost.Trim('[', ']'), [ref]$ip) -or $ip.AddressFamily -ne 'InterNetworkV6') {
+        throw 'Invalid relay IPv6 address.'
+    }
+} elseif (@($relayHost.TrimEnd('.').Split('.') | Where-Object { $_ -notmatch '^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$' }).Count -or $relayHost.Length -gt 253) {
+    throw 'Invalid relay hostname.'
+}
+if ($Meet) {
+    if ($Meet -match '[^0-9eE.,+\- \t]') { throw 'Invalid meeting point.' }
+    $parts = $Meet.Trim() -split '[ \t]*,[ \t]*|[ \t]+'
+    if ($parts.Count -ne 3) { throw 'Invalid meeting point: expected three coordinates.' }
+    $point = @()
+    foreach ($part in $parts) {
+        [single]$number = 0
+        if ($part -notmatch '^-?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$' -or
+            -not [single]::TryParse($part, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$number) -or
+            -not [single]::IsFinite($number)) { throw 'Invalid meeting point coordinate.' }
+        $point += $number
+    }
+    if ([Math]::Abs($point[0]) -ge 20000 -or [Math]::Abs($point[1]) -ge 20000 -or
+        [Math]::Abs($point[2]) -ge 3000 -or [Math]::Abs($point[0]) + [Math]::Abs($point[1]) -le 1) { throw 'Meeting point is outside supported world coordinates.' }
+}
 $launcher = Join-Path $root 'scripts\play-foxhound.ps1'
 $victory = Join-Path $root 'target\release\victory.exe'
 $exe = Join-Path $Game 'game_scarlett_master.exe'
@@ -30,38 +70,83 @@ $plugin = Join-Path $Game 'shvi\plugins\vicewire_remote.asi'
 $natives = Join-Path $Game 'shvi\natives\1794606036.json'
 $switch = Join-Path $Game 'shvi\remote.txt'
 foreach ($needed in $launcher, $victory, $exe, $hook, $plugin, $natives) {
-    if (-not (Test-Path -LiteralPath $needed)) { throw "Missing: $needed" }
+    if (-not (Test-Path -LiteralPath $needed -PathType Leaf)) { throw "Missing: $needed" }
 }
 $want = '4cf36d398780c4bc669eb61cebbcdf2d92eb7c75423119fa1d4561264198f4f7'
 if ((Get-FileHash -LiteralPath $natives -Algorithm SHA256).Hash -ne $want) {
     throw "The native table $natives is not the kit's. Back it up and copy the kit's shvi\natives\1794606036.json over it."
 }
 if (Get-Process victory -ErrorAction SilentlyContinue) { throw 'A game is already running. Close it first.' }
-Set-Content -LiteralPath $switch -Value 'on ghost' -Encoding ascii
 $meetFile = Join-Path $Game 'shvi\remote_meet.txt'
-if ($Meet) { Set-Content -LiteralPath $meetFile -Value $Meet -Encoding ascii }
-else { Remove-Item -LiteralPath $meetFile -Force -ErrorAction SilentlyContinue }
 
 # The config holds the room code: it is written beside this script and removed when the game ends.
 $config = Join-Path $root 'friend.cfg'
-if ($CodeFile) { $code = (Get-Content -LiteralPath $CodeFile -Raw).Trim() }
-else { $code = [Net.NetworkCredential]::new('', (Read-Host 'Room code' -AsSecureString)).Password.Trim() }
-if (-not $code) { throw 'No room code given.' }
-$lines = "relay = $Relay", "secret = $code", "name = $Name", 'mode = game', 'hz = 20', 'ghost = on', 'remote_peds = on'
-[IO.File]::WriteAllLines($config, $lines, [Text.UTF8Encoding]::new($false))
-$code = $null
+if (-not $PrepareOnly) {
+    if (Test-Path -LiteralPath $config) { throw 'friend.cfg already exists. Move it aside before joining.' }
+    foreach ($path in $switch, $meetFile) {
+        $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+        if ($item -and ($item.PSIsContainer -or $item.LinkType -or $item.IsReadOnly)) {
+            throw 'The plugin settings must be writable, regular files.'
+        }
+    }
+    if ($CodeFile) { $code = ([string](Get-Content -LiteralPath $CodeFile -Raw)).Trim() }
+    elseif ($CheckOnly) { 'Local files checked. Room code skipped. No changes made.'; return }
+    else { $code = [Net.NetworkCredential]::new('', (Read-Host 'Room code' -AsSecureString)).Password.Trim() }
+    Assert-ConfigValue $code 'room code'
+}
+if ($CheckOnly) { $code = $null; 'Checks passed. No files changed or processes started.'; return }
 
 # The layer reads its switches from the environment. VICTORY_MP is relative to this folder, where the layer runs.
 $switches = @{ VICTORY_NO_WATCHDOG = '1'; VICTORY_LOG = 'info' }
 foreach ($k in $More.Keys) { $switches[$k] = $More[$k] }
-$switches.VICTORY_MP = 'friend.cfg'; $switches.VICTORY_LOAD_DLLS = $hook
+if (-not $PrepareOnly) {
+    $switches.VICTORY_MP = 'friend.cfg'
+    $switches.VICTORY_LOAD_DLLS = $hook
+}
 $launch = @{ Exe = $exe; Dlss = $Dlss; More = $switches }
 if (-not $SeriesX) { $launch.SeriesS = $true }
 if ($FrameGen) { $launch.FrameGen = $true }
 if ($PrepareOnly) { $launch.PrepareOnly = $true }
+$previous = @{}
+$changed = @()
+$configCreated = $false
 try {
+    if (-not $PrepareOnly) {
+        foreach ($path in $switch, $meetFile) {
+            if (Test-Path -LiteralPath $path) { $previous[$path] = [IO.File]::ReadAllBytes($path) }
+            else { $previous[$path] = $null }
+        }
+        # CreateNew refuses to overwrite a config created after the preflight.
+        $stream = [IO.File]::Open($config, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        $configCreated = $true
+        try {
+            $lines = "relay = $Relay", "secret = $code", "name = $Name", 'mode = game', 'hz = 20', 'ghost = on', 'remote_peds = on'
+            $data = [Text.UTF8Encoding]::new($false).GetBytes(($lines -join "`n") + "`n")
+            $stream.Write($data, 0, $data.Length)
+        } finally { $stream.Dispose(); $code = $null; $lines = $null; $data = $null }
+        $changed += $switch
+        Set-Content -LiteralPath $switch -Value 'on ghost' -Encoding ascii
+        $changed += $meetFile
+        if ($Meet) { Set-Content -LiteralPath $meetFile -Value $Meet -Encoding ascii }
+        elseif ($null -ne $previous[$meetFile]) { Remove-Item -LiteralPath $meetFile -Force }
+    }
     "Client log: $(Join-Path $root 'g6mp-client.log')   Status: $(Join-Path $Game 'shvi\remote_status.txt')"
     & $launcher @launch
 } finally {
-    Remove-Item -LiteralPath $config -Force -ErrorAction SilentlyContinue
+    try {
+        if ($configCreated) { Remove-Item -LiteralPath $config -Force }
+    } finally {
+        $failed = @()
+        foreach ($path in $changed) {
+            try {
+                $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+                if ($item -and ($item.PSIsContainer -or $item.LinkType)) { throw 'Setting replaced.' }
+                if ($null -ne $previous[$path]) { [IO.File]::WriteAllBytes($path, $previous[$path]) }
+                elseif ($item) { Remove-Item -LiteralPath $path -Force }
+            } catch {
+                $failed += [IO.Path]::GetFileName($path)
+            }
+        }
+        if ($failed.Count) { throw "Could not restore plugin settings ($($failed -join ', '))." }
+    }
 }
