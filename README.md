@@ -96,5 +96,10 @@ from an earlier session are ignored. The relay assigns seats and shares a pose.
 Ten seconds without a valid position update releases the affected seat even if
 the connection is still alive. Sending a fresh stationary pose keeps the seat.
 After a driver timeout the passenger can request a switch to take the wheel.
+The relay keeps the last accepted car position across a handoff. A driver
+update can move it at most four meters plus 100 meters per second of elapsed
+time, capped at a quarter second. A rejected jump leaves the car in place
+and does not extend the seat timeout. The plugin starts a new motion sample
+when the seat assignment changes, even if the player keeps the same role.
 Vehicle rendering, seat attachments and character animations still need in-game
 verification.

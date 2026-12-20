@@ -30,6 +30,13 @@ other hosting overrides. In the new directory use
 The [server configuration](https://docs.revive.mp/server/configuration/)
 binds the test to 127.0.0.1. Other PCs cannot join that address. Leave the
 Foxhound relay, Join.ps1 and its plugins out of this directory.
+
+With the server running, open a second PowerShell window and run
+`& "$env:VICEWIRE_BUILD_DIR\vicewire-host-check.exe"` after the kit build.
+It sends one [status request](https://docs.revive.mp/integrations/server-discovery/)
+to `127.0.0.1:7777` and checks the server name, version and local configuration.
+An empty room should report `0/2 connected`. This checks the host only.
+It does not join the game, list player names or test public connectivity.
 Use the server's `quit` command to end an interactive test.
 
 ## Two-player job

@@ -863,10 +863,10 @@ index 0000000..2a631b7
 +workspace = true
 diff --git a/crates/g6mp-relay/src/car.rs b/crates/g6mp-relay/src/car.rs
 new file mode 100644
-index 0000000..97e52c4
+index 0000000..c080cf7
 --- /dev/null
 +++ b/crates/g6mp-relay/src/car.rs
-@@ -0,0 +1,212 @@
+@@ -0,0 +1,274 @@
 +//! Optional one-car room. Only the relay assigns seats. The first driver
 +//! establishes the parked position. No vehicle assets or game handles travel.
 +use g6mp_proto::{PlayerState, ride::*};
@@ -946,11 +946,37 @@ index 0000000..97e52c4
 +        let request = input.flags & COMMAND;
 +        let current = epoch(input.flags) == self.epoch;
 +        let previous = self.seat(id);
++        // A new driver may still be reporting its old on-foot position. Allow
++        // boarding slack plus bounded travel since the last accepted car pose,
++        // never an unbounded jump after a stall or a seat handoff.
++        let continuous = previous != Some(0)
++            || self.parked.is_none_or(|pose| {
++                let elapsed = self.last_move.map_or(Duration::ZERO, |last| {
++                    now.saturating_duration_since(last)
++                        .min(Duration::from_millis(250))
++                });
++                let distance = 4.0 + 100.0 * elapsed.as_secs_f32();
++                pose.pos
++                    .iter()
++                    .zip(input.pos)
++                    .map(|(a, b)| (a - b).powi(2))
++                    .sum::<f32>()
++                    <= distance * distance
++            });
++        let accepted = current && continuous;
++        if current
++            && !continuous
++            && request == 0
++            && let Some(pose) = &mut self.parked
++        {
++            // Echo a correction without moving the car or renewing the seat.
++            pose.vel = [0.0; 3];
++        }
 +        let occupant = Occupant {
 +            id,
 +            last_sample: now,
 +        };
-+        if let Some(i) = previous {
++        if accepted && let Some(i) = previous {
 +            self.seats[i] = Some(occupant);
 +        }
 +        input.flags &= !RESERVED;
@@ -965,10 +991,13 @@ index 0000000..97e52c4
 +                        .sum::<f32>()
 +                        <= 4.0 * 4.0
 +                });
-+                if nearby && self.seats[i].is_none() && current {
++                if nearby && self.seats[i].is_none() && accepted {
 +                    self.parked.get_or_insert(input);
 +                    self.seats[i] = Some(occupant);
 +                    self.changed();
++                    if i == 0 {
++                        self.last_move = Some(now);
++                    }
 +                }
 +            }
 +            (Some(_), EXIT) if current => {
@@ -979,11 +1008,14 @@ index 0000000..97e52c4
 +                input.vel = [0.0; 3];
 +                input.heading = car.heading;
 +            }
-+            (Some(i), SWITCH) if current && (i == 0 || self.seats[0].is_none()) => {
++            (Some(i), SWITCH) if accepted && (i == 0 || self.seats[0].is_none()) => {
 +                self.seats.swap(0, 1);
 +                self.changed();
++                // Continuity starts at the handoff, but each occupant keeps
++                // its own last_sample lease until it supplies a valid sample.
++                self.last_move = Some(now);
 +            }
-+            (Some(0), 0) if current => {
++            (Some(0), 0) if accepted => {
 +                self.parked = Some(input);
 +                self.last_move = Some(now);
 +            }
@@ -1019,6 +1051,36 @@ index 0000000..97e52c4
 +        }
 +        out
 +    }
++}
++
++#[test]
++fn a_distant_pose_cannot_renew_a_driver_or_move_a_parked_car() {
++    let t = Instant::now();
++    let mut car = Car::default();
++    let state = |flags, x, z| PlayerState {
++        flags,
++        pos: [x, 50., z],
++        vel: [10., 0., 0.],
++        ..Default::default()
++    };
++    car.update(1, state(DRIVER, 50., 2.), t);
++    car.update(2, state(PASSENGER | stamp(1), 51., 2.), t);
++    let latest = t + Duration::from_millis(200);
++    // Ordinary movement after four missed ticks is still valid.
++    car.update(1, state(stamp(2), 70., 2.), latest);
++    let after = latest + Duration::from_secs(9);
++    for (x, z) in [(70., 800.), (600., 2.)] {
++        let out = car.update(1, state(stamp(2), x, z), after);
++        assert_eq!(out.len(), 2);
++        assert!(
++            out.iter()
++                .all(|(_, p)| p.pos == [70., 50., 2.] && p.vel == [0.; 3])
++        );
++    }
++    car.update(2, state(stamp(2), 71., 2.), after);
++    car.expire(latest + super::TIMEOUT);
++    assert_eq!(car.seat(1), None);
++    assert_eq!(car.seat(2), Some(1));
 +}
 +
 +#[test]
@@ -2140,10 +2202,10 @@ index 0000000..241656d
 +}
 diff --git a/crates/g6mp-relay/tests/session.rs b/crates/g6mp-relay/tests/session.rs
 new file mode 100644
-index 0000000..500f2c8
+index 0000000..db7fe81
 --- /dev/null
 +++ b/crates/g6mp-relay/tests/session.rs
-@@ -0,0 +1,198 @@
+@@ -0,0 +1,203 @@
 +//! Real v1 UDP peers against the relay executable, including source-port reuse.
 +use g6mp_proto::{MAX_DATAGRAM, Message, Packet, PlayerState, secret_from};
 +use std::io::{BufRead, BufReader};
@@ -2310,7 +2372,12 @@ index 0000000..500f2c8
 +    request(&b, bid, 6, 0, 2, 600.0);
 +    both(bid, DRIVER, 3, 103.0);
 +    both(aid, PASSENGER, 3, 103.0);
-+    request(&b, bid, 7, 0, 3, 105.0);
++    // An acknowledged handoff does not make a stale passenger position
++    // the new car origin. Both peers must see the same correction.
++    request(&b, bid, 7, 0, 3, 600.0);
++    both(bid, DRIVER, 3, 103.0);
++    both(aid, PASSENGER, 3, 103.0);
++    request(&b, bid, 8, 0, 3, 105.0);
 +    both(bid, DRIVER, 3, 105.0);
 +    both(aid, PASSENGER, 3, 105.0);
 +    send(&b, bid, Message::Bye);
@@ -2324,7 +2391,7 @@ index 0000000..500f2c8
 +    assert_ne!(fresh, bid);
 +    assert!(matches!(recv(&b).message, Message::Joined { id, .. } if id == aid));
 +    assert!(matches!(recv(&a).message, Message::Joined { id, .. } if id == fresh));
-+    request(&b, bid, 8, 0, 3, 600.0);
++    request(&b, bid, 9, 0, 3, 600.0);
 +    request(&a, aid, 4, SWITCH, 4, 105.0);
 +    both(aid, DRIVER, 5, 105.0);
 +    request(&a, aid, 5, EXIT, 5, 777.0);

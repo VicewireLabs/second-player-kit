@@ -114,6 +114,48 @@ void locomotion() {
     CHECK(std::string_view(motion_name(*a.sample(1100))) == "passenger");
     CHECK(a.sample(1100)->pos[0] == 13);
     CHECK(b.sample(1100)->pos[0] == 10);
+
+    // Relay epochs occupy bits 8..23, independent of the assigned seat.
+    // A teammate joining/leaving can advance an unchanged driver's or
+    // passenger's epoch and stop the car. Do not blend across that boundary.
+    for (const auto role : {1u << 24, 2u << 24}) {
+        for (const auto old_epoch : {1u, 65535u}) {
+            Track seated;
+            auto before = pose(1000, 10, 100);
+            before.pose.vel = {20, 0, 0};
+            before.pose.flags = role | (old_epoch << 8);
+            auto after = pose(1050, 11, 101);
+            after.pose.vel = {};
+            after.pose.flags = role | (((old_epoch + 1) & 0xffffu) << 8);
+            seated.accept(before, 1000);
+            seated.accept(after, 1050);
+            const auto sample = seated.sample(1125);
+            CHECK(sample && sample->pos == after.pose.pos);
+            CHECK(sample->vel == after.pose.vel);
+            CHECK(sample->flags == after.pose.flags);
+        }
+    }
+    // Ordinary on-foot flags have no shared-car marker. Changes in these
+    // bits must retain the normal movement interpolation in legacy mode.
+    Track legacy;
+    auto before = pose(1000, 10, 100);
+    before.pose.vel = {20, 0, 0};
+    before.pose.flags = 0x00000101u;
+    auto after = pose(1050, 11, 101);
+    after.pose.vel = {};
+    after.pose.flags = 0x00000201u;
+    legacy.accept(before, 1000);
+    legacy.accept(after, 1050);
+    CHECK(legacy.sample(1125)->pos[0] == 100.5f);
+    CHECK(legacy.sample(1125)->vel[0] == 10.0f);
+
+    // A stable seat epoch still interpolates normally.
+    Track stable;
+    before.pose.flags = after.pose.flags = (1u << 24) | (3u << 8);
+    stable.accept(before, 1000);
+    stable.accept(after, 1050);
+    CHECK(stable.sample(1125)->pos[0] == 100.5f);
+    CHECK(stable.sample(1125)->vel[0] == 10.0f);
 }
 
 void lifetimes() {

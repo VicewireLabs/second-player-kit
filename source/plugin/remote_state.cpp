@@ -148,7 +148,13 @@ void Track::accept(const Record& r, std::uint64_t now) {
     if (count_) {
         const auto& last = samples_[count_ - 1];
         if (!newer(r.seq, last.seq) || r.received_ms < last.received_ms) return;
-        if (seat(r.pose) != seat(last.pose) || distance_squared(r.pose.pos, last.pose.pos) > kTeleportSquared
+        const auto role = seat(r.pose);
+        // Assigned driver/passenger roles identify shared-car samples. Their
+        // epoch is bits 8..23 and can change without changing this peer's role.
+        // On-foot legacy flags do not establish shared-car epoch semantics.
+        const bool seat_epoch_changed = (role == 1 || role == 2)
+            && ((r.pose.flags ^ last.pose.flags) & 0x00ffff00u) != 0;
+        if (role != seat(last.pose) || seat_epoch_changed || distance_squared(r.pose.pos, last.pose.pos) > kTeleportSquared
             || r.received_ms - last.received_ms > kMaxGapMs) {
             count_ = 0;
         } else if (r.received_ms == last.received_ms) {

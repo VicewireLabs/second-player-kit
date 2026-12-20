@@ -16,7 +16,7 @@ KIT = Path(__file__).resolve().parents[1]
 BASE = "297f58aee64f5141e6601909702ffeaf264565fc"
 PATCHES = [
     ("foxhound-mp.patch", "4eb26df2626cb905f112f2b0ba4bf304290a351f"),
-    ("foxhound-session.patch", "4dadf300068e5191ef22b82a7146f34cb7ec3bdb"),
+    ("foxhound-session.patch", "315328da79c97d9682d0b832074efaca537f6e77"),
 ]
 REQUIRED = {
     "runtime/Join.ps1", "runtime/scripts/play-foxhound.ps1",
@@ -103,13 +103,19 @@ def main():
     ctest = Path(cmake).resolve(strict=True).with_name("ctest.exe")
     run(sys.executable, "-B", KIT / "tests/test_join.py")
     run(sys.executable, "-B", KIT / "tests/test_prepare_host.py")
+    status_source = KIT / "source/revived/host_check.rs"
+    status_tests = out / "host-check-tests.exe"
+    run("rustc", "--edition=2021", "-Dwarnings", "--test", status_source, "-o", status_tests)
+    run(status_tests)
+    run("rustc", "--edition=2021", "-Dwarnings", "-C", "target-feature=+crt-static",
+        "-O", status_source, "-o", out / "vicewire-host-check.exe")
     plugin = out / "plugin"
     run(cmake, "-S", KIT / "source/plugin", "-B", plugin, "-G", "Visual Studio 17 2022",
         "-A", "x64", "-DSHVI_SDK=" + sdk.as_posix())
     run(cmake, "--build", plugin, "--config", "Release")
     run(ctest, "--test-dir", plugin, "-C", "Release", "--no-tests=error", "--output-on-failure")
     verify_rust(fox, out)
-    for artifact in ("rust/release/victory.exe", "rust/release/g6mp-relay.exe",
+    for artifact in ("vicewire-host-check.exe", "rust/release/victory.exe", "rust/release/g6mp-relay.exe",
                      "plugin/shvi/plugins/vicewire_remote.asi"):
         print(digest(out / artifact), artifact)
     print("Windows build and synthetic sessions passed. Game rendering is unverified.")
