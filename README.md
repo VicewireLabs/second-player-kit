@@ -95,6 +95,14 @@ The release build produces `g6mp-relay.exe`. Supply a disposable room code throu
 for loopback tests. This prototype is for trusted networks. Keep it off the public
 internet. The nine-participant limit comes from mailbox capacity.
 
+Use the rebuilt client and relay together to test a quick restart. A new
+admission gets a fresh tag even when the relay reuses the same player IDs.
+After rejoining, both ends discard old movement and leave packets. The
+client accepts one response per join request and retries that request
+for up to six seconds. Older v1 peers can still connect with their original
+packet format but lack this protection. A tagged client needs a fresh
+connection to switch back to a legacy relay. Tags do not authenticate peers.
+
 For seat arbitration tests use `--shared-car` on the rebuilt relay. On each
 PC, work in a separate copy of the runtime. Use the build output's
 `rust/release/victory.exe` as `target/release/victory.exe` in that copy,

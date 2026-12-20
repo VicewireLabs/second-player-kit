@@ -16,7 +16,7 @@ KIT = Path(__file__).resolve().parents[1]
 BASE = "297f58aee64f5141e6601909702ffeaf264565fc"
 PATCHES = [
     ("foxhound-mp.patch", "4eb26df2626cb905f112f2b0ba4bf304290a351f"),
-    ("foxhound-session.patch", "d0322f01c79595cc42f4867e7e3d8cc44feb01d7"),
+    ("foxhound-session.patch", "2a913ed35d9246e5cdd6453c56af9e2e330c3554"),
 ]
 REQUIRED = {
     "runtime/Join.ps1", "runtime/scripts/play-foxhound.ps1",
