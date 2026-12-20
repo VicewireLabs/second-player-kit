@@ -12,6 +12,10 @@ inline constexpr std::size_t kSlots = 8;
 inline constexpr std::size_t kHeaderBytes = 16;
 inline constexpr std::size_t kRecordBytes = 64;
 inline constexpr std::uint64_t kTimeoutMs = 3000;
+inline constexpr std::uint64_t kPairFreshMs = 250;
+// Set by the local network worker only after matching both relay echoes.
+inline constexpr std::uint32_t kPairedDriver = 1u << 30;
+inline constexpr std::uint32_t kPairedPassenger = 1u << 31;
 inline constexpr std::size_t kModelFileBytes = 4096;
 
 using Bytes = std::array<std::uint8_t, kHeaderBytes + kSlots * kRecordBytes>;
@@ -33,6 +37,10 @@ struct Pose {
     std::uint32_t sender_ms = 0;
 };
 
+// A locomotion hint for each interpolated peer. No game animation IDs cross
+// the wire, and two seats are discrete states rather than a blended pose.
+const char* motion_name(const Pose& pose);
+
 struct Record {
     Kind kind = Kind::Empty;
     Key key{};
@@ -47,22 +55,34 @@ std::optional<Snapshot> decode(std::span<const std::uint8_t> bytes);
 bool plausible_position(const Vec3& position);
 float distance_squared(const Vec3& a, const Vec3& b);
 float engine_heading(float radians);
+std::uint32_t seat(const Pose& pose);
 
 class Track {
 public:
     void accept(const Record& record, std::uint64_t now);
     std::optional<Pose> sample(std::uint64_t now) const;
+    // Seat decisions use the last accepted record, never an interpolated flag.
+    const Record* latest() const { return count_ ? &samples_[count_ - 1].record : nullptr; }
     Key key() const { return key_; }
 
 private:
+    std::optional<Pose> raw_sample(std::uint64_t now) const;
+    float correction_weight(std::uint64_t now) const;
+    void settle(const Vec3& previous, std::uint64_t now);
+    Vec3 correction_{};
+    std::uint64_t correction_at_ = 0;
     Key key_{};
     bool left_ = false;
-    std::array<Record, 8> samples_{};
+    struct Frame {
+        Record record{};
+        std::uint64_t motion_ms = 0; // Rendering only. Never authorizes a seat or extends a lifetime.
+    };
+    std::array<Frame, 8> samples_{};
     std::size_t count_ = 0;
 };
 
 std::string_view trim(std::string_view text);
-enum class Mode { Off, Wrapper, Ambient, Lead, LeadFree, Ghost, GhostLead };
+enum class Mode { Off, Wrapper, Ambient, Lead, LeadFree, Ghost, GhostLead, Ride, Follow, Gaits };
 Mode parse_mode(std::string_view text);
 
 // Candidate mailbox extension. Only the local equipped key is sampled today.

@@ -1,0 +1,4461 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 4bfa458..c498c9d 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -202,6 +202,7 @@ name = "g6mp-client"
+ version = "0.1.0"
+ dependencies = [
+  "g6mp-proto",
++ "g6mp-relay",
+  "windows-sys",
+ ]
+
+@@ -209,6 +210,13 @@ dependencies = [
+ name = "g6mp-proto"
+ version = "0.1.0"
+
++[[package]]
++name = "g6mp-relay"
++version = "0.1.0"
++dependencies = [
++ "g6mp-proto",
++]
++
+ [[package]]
+ name = "getrandom"
+ version = "0.4.3"
+diff --git a/crates/g6mp-client/Cargo.toml b/crates/g6mp-client/Cargo.toml
+index 7e3e503..745d061 100644
+--- a/crates/g6mp-client/Cargo.toml
++++ b/crates/g6mp-client/Cargo.toml
+@@ -13,6 +13,9 @@ crate-type = ["rlib"]
+ [dependencies]
+ g6mp-proto = { path = "../g6mp-proto" }
+
++[dev-dependencies]
++g6mp-relay = { path = "../g6mp-relay" }
++
+ [target.'cfg(windows)'.dependencies]
+ windows-sys = { workspace = true, features = [
+     "Win32_Foundation",
+diff --git a/crates/g6mp-client/src/config.rs b/crates/g6mp-client/src/config.rs
+index 8458152..692246b 100644
+--- a/crates/g6mp-client/src/config.rs
++++ b/crates/g6mp-client/src/config.rs
+@@ -8,6 +8,7 @@
+ //! mode   = game                  # game | circle (synthetic walk, to test without the game)
+ //! ghost  = on                    # show the other player as an NPC moved by the game's SetMatrix
+ //! remote_peds = off              # on publishes to vicewire_remote and disables the NPC ghost
++//! shared_car = off               # on enables private relay seat commands, no game vehicle control
+ //! chains = 9e2d030:c90:200, 9e2d070:a0:200   # image RVA : offsets…, hex (each but the last is dereferenced)
+ //! ```
+
+@@ -47,6 +48,7 @@ pub struct Config {
+     /// Turn the ghost NPC to the other player's heading (rotation rows of its matrix).
+     pub ghost_turn: bool,
+     pub remote_peds: bool,
++    pub shared_car: bool,
+ }
+
+ impl Config {
+@@ -76,6 +78,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
+         ghost: false,
+         ghost_turn: true,
+         remote_peds: false,
++        shared_car: false,
+     };
+     for (n, raw) in text.lines().enumerate() {
+         let line = raw.split('#').next().unwrap_or("").trim();
+@@ -111,6 +114,13 @@ pub fn parse(text: &str) -> Result<Config, String> {
+                     _ => return Err("remote_peds must be on or off".into()),
+                 }
+             }
++            "shared_car" => {
++                c.shared_car = match v {
++                    "on" => true,
++                    "off" => false,
++                    _ => return Err("shared_car must be on or off".into()),
++                }
++            }
+             "chains" => {
+                 c.chains = v
+                     .split(',')
+@@ -141,6 +151,9 @@ mod tests {
+         assert_eq!(c.chains.len(), DEFAULT_CHAINS.len());
+         assert!(!c.ghost);
+         assert!(!c.remote_peds);
++        assert!(!c.shared_car);
++        assert!(parse("relay=a:1\nsecret=x\nshared_car=on").unwrap().shared_car);
++        assert!(parse("relay=a:1\nsecret=x\nshared_car=maybe").is_err());
+         assert!(parse("relay=a:1\nsecret=x\nghost=on").unwrap().uses_npc_ghost());
+         let c = parse("relay=a:1\nsecret=x\nghost=on\nremote_peds=on").unwrap();
+         assert!(c.remote_peds && c.uses_npc_ghost());
+diff --git a/crates/g6mp-client/src/mailbox.rs b/crates/g6mp-client/src/mailbox.rs
+index 9a3b323..c47ca7e 100644
+--- a/crates/g6mp-client/src/mailbox.rs
++++ b/crates/g6mp-client/src/mailbox.rs
+@@ -93,7 +93,9 @@ impl Peers {
+             .iter()
+             .position(|s| s.peer == peer && (s.kind == Kind::Pose || s.timed_out));
+         let index = if let Some(index) = known {
+-            if (state.seq.wrapping_sub(self.slots[index].state.seq) as i32) <= 0 {
++            if (state.seq.wrapping_sub(self.slots[index].state.seq) as i32) <= 0
++                || now < self.slots[index].received_ms
++            {
+                 return false;
+             }
+             index
+@@ -133,6 +135,32 @@ impl Peers {
+         true
+     }
+
++    /// Add client-local pair confirmation to an already accepted exact sample.
++    /// This never renews freshness, changes generation or resurrects a departure.
++    pub(crate) fn confirm(&mut self, peer: u32, state: PlayerState, now: u64) -> bool {
++        const LOCAL: u32 = (1u32 << 31) | (1u32 << 30);
++        let Some(slot) = self
++            .slots
++            .iter_mut()
++            .find(|s| s.peer == peer && s.kind == Kind::Pose)
++        else {
++            return false;
++        };
++        let mut expected = slot.state;
++        expected.flags &= !LOCAL;
++        let mut supplied = state;
++        supplied.flags &= !LOCAL;
++        if now.saturating_sub(slot.received_ms) >= 250
++            || supplied != expected
++            || state.flags & LOCAL == 0
++        {
++            return false;
++        }
++        let previous = slot.state.flags;
++        slot.state.flags |= state.flags & LOCAL;
++        slot.state.flags != previous
++    }
++
+     fn vacancy(&self, peer: u32) -> Option<usize> {
+         self.slots
+             .iter()
+@@ -174,6 +202,27 @@ impl Peers {
+         changed
+     }
+
++    /// An accepted self echo can end the old ride before the other half of
++    /// the new assignment arrives. Signal departure to the renderer now,
++    /// retaining the peer's sequence floor for the next valid sample.
++    pub(crate) fn revoke_old_seats(&mut self, own: PlayerState, now: u64) -> bool {
++        use g6mp_proto::ride::{COMMAND, DRIVER, PASSENGER, epoch};
++        let mut changed = false;
++        for slot in &mut self.slots {
++            if slot.kind == Kind::Pose
++                && matches!(slot.state.flags & COMMAND, DRIVER | PASSENGER)
++                && epoch(slot.state.flags) != epoch(own.flags)
++                && own.seq.wrapping_sub(slot.state.seq) as i32 > 0
++            {
++                slot.kind = Kind::Left;
++                slot.received_ms = now;
++                slot.timed_out = true;
++                changed = true;
++            }
++        }
++        changed
++    }
++
+     pub fn reset(&mut self, now: u64) {
+         self.retired = [0; RETIRED_IDS];
+         self.retired_next = 0;
+@@ -222,6 +271,27 @@ mod tests {
+         }
+     }
+
++    #[test]
++    fn handoff_retires_previous_seats_without_removing_bystanders_or_newer_poses() {
++        use g6mp_proto::ride::{DRIVER, PASSENGER, stamp};
++        let mut peers = Peers::default();
++        let assigned = |seq, flags| PlayerState {
++            flags,
++            ..state(seq)
++        };
++        assert!(peers.state(1, assigned(10, stamp(7) | DRIVER | (1 << 30)), 100));
++        assert!(peers.state(2, assigned(8, stamp(7)), 100));
++        assert!(peers.state(3, assigned(15, stamp(9) | PASSENGER), 100));
++        assert!(peers.revoke_old_seats(assigned(11, stamp(8) | DRIVER), 110));
++        assert_eq!(peers.slots[0].kind as u32, Kind::Left as u32);
++        assert_eq!(peers.slots[1].kind as u32, Kind::Pose as u32);
++        assert_eq!(peers.slots[2].kind as u32, Kind::Pose as u32);
++        assert!(!peers.state(1, assigned(10, stamp(7) | DRIVER), 120));
++        assert!(peers.state(1, assigned(11, stamp(8) | PASSENGER), 120));
++        assert!(peers.slots[0].generation > 3);
++        assert!(!peers.revoke_old_seats(assigned(12, stamp(8) | DRIVER), 130));
++    }
++
+     #[test]
+     fn pose_and_leave_match_v1_fixture() {
+         let mut peers = Peers::default();
+diff --git a/crates/g6mp-client/src/mailbox/windows.rs b/crates/g6mp-client/src/mailbox/windows.rs
+index 97bea64..17413fa 100644
+--- a/crates/g6mp-client/src/mailbox/windows.rs
++++ b/crates/g6mp-client/src/mailbox/windows.rs
+@@ -25,7 +25,7 @@ fn name(suffix: &str) -> Vec<u16> {
+         .collect()
+ }
+
+-fn tick_ms() -> u64 {
++pub(crate) fn tick_ms() -> u64 {
+     unsafe { GetTickCount64() }
+ }
+
+@@ -115,6 +115,41 @@ pub struct Publisher {
+ }
+
+ impl Publisher {
++    #[cfg(test)]
++    pub(crate) fn published_pose(
++        &self,
++        capture: impl FnOnce(&[u8]),
++    ) -> Option<(u32, u64, u32, [f32; 3])> {
++        use windows_sys::Win32::System::Memory::{FILE_MAP_READ, OpenFileMappingW};
++        // The sole writer is the current network thread. Read the actual
++        // published bytes, not the in-memory peers waiting to be flushed.
++        let section = Handle(unsafe { OpenFileMappingW(FILE_MAP_READ, 0, name("data").as_ptr()) });
++        assert!(!section.0.is_null());
++        let view = unsafe { MapViewOfFile(section.0, FILE_MAP_READ, 0, 0, BYTE_LEN) };
++        assert!(!view.Value.is_null());
++        let mut bytes = [0u8; BYTE_LEN];
++        unsafe { copy_nonoverlapping(view.Value.cast::<u8>(), bytes.as_mut_ptr(), BYTE_LEN) };
++        assert_eq!(unsafe { UnmapViewOfFile(view) }, 1);
++        assert_eq!(&bytes[..4], b"VWRM");
++        capture(&bytes);
++        let read = |s: &[u8]| u32::from_le_bytes(s.try_into().unwrap());
++        let mut live = bytes[super::HEADER..]
++            .chunks_exact(super::RECORD)
++            .filter(|s| read(&s[..4]) == 1);
++        let pose = live.next()?;
++        assert!(
++            live.next().is_none(),
++            "one remote player occupied two slots"
++        );
++        let pos = std::array::from_fn(|i| f32::from_bits(read(&pose[32 + 4 * i..36 + 4 * i])));
++        Some((
++            read(&pose[4..8]),
++            u64::from_le_bytes(pose[8..16].try_into().unwrap()),
++            read(&pose[24..28]),
++            pos,
++        ))
++    }
++
+     pub fn new() -> io::Result<Self> {
+         Ok(Self {
+             mapping: Mapping::new()?,
+@@ -123,8 +158,29 @@ impl Publisher {
+         })
+     }
+
+-    pub fn state(&mut self, peer: u32, state: PlayerState) {
+-        self.dirty |= self.peers.state(peer, state, tick_ms());
++    pub fn state(&mut self, peer: u32, state: PlayerState) -> bool {
++        self.state_aged(peer, state, std::time::Duration::ZERO)
++    }
++
++    pub(crate) fn state_aged(
++        &mut self,
++        peer: u32,
++        state: PlayerState,
++        age: std::time::Duration,
++    ) -> bool {
++        // Preserve the first leg's age in the plugin's own clock domain.
++        let received = tick_ms().saturating_sub(age.as_millis() as u64);
++        let accepted = self.peers.state(peer, state, received);
++        self.dirty |= accepted;
++        accepted
++    }
++
++    pub(crate) fn confirm(&mut self, peer: u32, state: PlayerState) {
++        self.dirty |= self.peers.confirm(peer, state, tick_ms());
++    }
++
++    pub(crate) fn revoke_old_seats(&mut self, own: PlayerState) {
++        self.dirty |= self.peers.revoke_old_seats(own, tick_ms());
+     }
+
+     pub fn left(&mut self, peer: u32) {
+diff --git a/crates/g6mp-client/src/position.rs b/crates/g6mp-client/src/position.rs
+index 87f9c56..b1205c5 100644
+--- a/crates/g6mp-client/src/position.rs
++++ b/crates/g6mp-client/src/position.rs
+@@ -59,7 +59,7 @@ impl Motion {
+             if dt > 1e-3 {
+                 vel = [(p[0] - q[0]) / dt, (p[1] - q[1]) / dt, (p[2] - q[2]) / dt];
+                 // A teleport (cutscene, respawn) is not a velocity.
+-                if vel[0].hypot(vel[1]) > 80.0 {
++                if vel[0].hypot(vel[1]).hypot(vel[2]) > 80.0 {
+                     vel = [0.0; 3];
+                 }
+             }
+@@ -82,6 +82,16 @@ pub fn circle(t: f32) -> [f32; 3] {
+ mod tests {
+     use super::*;
+
++    #[test]
++    fn vertical_respawn_does_not_poison_the_next_pose() {
++        let mut motion = Motion::default();
++        motion.update([50.0, 70.0, 3.0], 0.0);
++        let p = [50.0, 70.0, 103.0];
++        let (v, h) = motion.update(p, 0.05);
++        assert_eq!(v, [0.0; 3]);
++        assert!(acceptable_remote(p, v, h));
++    }
++
+     #[test]
+     fn consensus_needs_a_quorum_and_ignores_junk() {
+         let p = [-2755.5, -2915.6, 12.9];
+diff --git a/crates/g6mp-client/src/win.rs b/crates/g6mp-client/src/win.rs
+index 7b676d7..89ed973 100644
+--- a/crates/g6mp-client/src/win.rs
++++ b/crates/g6mp-client/src/win.rs
+@@ -4,12 +4,13 @@
+ use std::ffi::c_void;
+ use std::fs::OpenOptions;
+ use std::io::{ErrorKind, Write};
+-use std::net::UdpSocket;
++use std::net::{ToSocketAddrs, UdpSocket};
+ use std::path::{Path, PathBuf};
+ use std::sync::OnceLock;
+ use std::time::{Duration, Instant};
+
+-use g6mp_proto::{MAX_DATAGRAM, Message, Packet, PlayerState, Recv, recv_one, secret_from};
++use g6mp_proto::{MAX_DATAGRAM, Message, Packet, PlayerState, Recv, RefuseReason, recv_one, secret_from};
++use g6mp_proto::session::{Probe, tagged, traffic_tag};
+ use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+ use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+@@ -18,6 +19,8 @@ use crate::config::{self, Config, Mode};
+ use crate::mailbox::windows::Publisher;
+ use crate::position::{Motion, acceptable_remote, circle, consensus};
+
++mod seats;
++
+ /// The live Xbox 1.0.2.1 executable's BLAKE3, before the loader applies patches.
+ const GAME_HASH: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+ /// Where the log and `g6mp-ghost.off` live: next to the config file.
+@@ -192,24 +195,78 @@ fn run(cfg: &Config, image: Option<u64>) {
+         // Give the title time to populate the position chains.
+         std::thread::sleep(Duration::from_secs(20));
+     }
+-    if let Err(e) = network(cfg, image) {
+-        log(&format!("network stopped: {e}"));
++    // The plugin holds its mapping open. It must outlive every socket, or a
++    // replacement publisher will collide with the reader's existing handles.
++    let mut publisher = if cfg.remote_peds {
++        match Publisher::new() {
++            Ok(publisher) => {
++                log("remote peds: mailbox created");
++                Some(publisher)
++            }
++            Err(e) => {
++                log(&format!("remote peds: could not create mailbox: {e}"));
++                None
++            }
++        }
++    } else {
++        None
++    };
++    let mut backoff = Duration::from_secs(1);
++    while let Err(e) = network(cfg, image, &mut publisher, |_, controls| {
++        if cfg.shared_car && let Some(dir) = CONFIG_DIR.get() {
++            controls.poll(dir, Instant::now());
++        }
++        true
++    }) {
++        clear_display(&mut publisher);
++        if matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::PermissionDenied) {
++            log(&format!("network stopped: {e}"));
++            return;
++        }
++        log(&format!("network interrupted: {e}; retry in {}s", backoff.as_secs()));
++        std::thread::sleep(backoff);
++        backoff = (backoff * 2).min(Duration::from_secs(8));
++    }
++}
++
++const KEEPALIVE: Duration = Duration::from_secs(2);
++const SILENCE: Duration = Duration::from_secs(6);
++
++fn clear_display(publisher: &mut Option<Publisher>) {
++    if let Some(publisher) = publisher {
++        publisher.reset();
++        publisher.flush();
++    }
++    if let Ok(mut target) = crate::ghost::TARGET.lock() {
++        *target = None;
+     }
+ }
+
+-fn network(cfg: &Config, image: Option<u64>) -> std::io::Result<()> {
+-    let socket = UdpSocket::bind("0.0.0.0:0")?;
+-    socket.connect(&cfg.relay)?;
++fn network(
++    cfg: &Config,
++    image: Option<u64>,
++    publisher: &mut Option<Publisher>,
++    mut running: impl FnMut(Option<&Publisher>, &mut seats::Seats) -> bool,
++) -> std::io::Result<()> {
++    let relay = cfg.relay.to_socket_addrs()?.min_by_key(|a| a.is_ipv6())
++        .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "empty relay address"))?;
++    let socket = UdpSocket::bind(if relay.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" })?;
++    socket.connect(relay)?;
+     let period = Duration::from_secs_f64(1.0 / f64::from(cfg.hz));
+     socket.set_read_timeout(Some(Duration::from_millis(5)))?;
++    let started = std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .unwrap_or_default().as_micros() as u64;
++    let mut probe = Probe { started: started.max(1), number: 0 };
++    let mut pending: Option<Instant> = None;
++    let mut tag = 0;
+     let hello = Packet::new(
+         0,
+         Message::Hello {
+             secret: secret_from(&cfg.secret),
+             name: cfg.name.clone(),
+         },
+-    )
+-    .encode();
++    );
+
+     let start = Instant::now();
+     let (mut id, mut seq) = (0u32, 0u32);
+@@ -217,39 +274,45 @@ fn network(cfg: &Config, image: Option<u64>) -> std::io::Result<()> {
+         (start, start, start + Duration::from_secs(5));
+     let mut motion = Motion::default();
+     let mut remote = RemotePeer::default();
+-    let mut publisher = if cfg.remote_peds {
+-        match Publisher::new() {
+-            Ok(publisher) => {
+-                log("remote peds: mailbox created");
+-                Some(publisher)
+-            }
+-            Err(e) => {
+-                log(&format!("remote peds: could not create mailbox: {e}"));
+-                None
+-            }
+-        }
+-    } else {
+-        None
+-    };
++    let mut seats = seats::Seats::default();
+     let (mut sent, mut unknown, mut heard, mut dropped) = (0u64, 0u64, 0u64, 0u64);
+     let mut last_pos: Option<[f32; 3]> = None;
+-    let mut last_state_sent = start;
++    let mut last_welcome = start;
+     let mut last_reads: Vec<Option<[f32; 3]>> = Vec::new();
+     let mut buf = [0u8; MAX_DATAGRAM];
+     loop {
+         let now = Instant::now();
+-        if let Some(publisher) = &mut publisher {
++        if let Some(publisher) = publisher.as_mut() {
+             publisher.flush();
+         }
+-        // Hello until welcomed; afterwards also as a keepalive while there is
+-        // no position to send (the relay drops a silent player after 10 s and
+-        // answers a hello with the same id, or a new one if it had dropped us).
+-        // Dedicated mode also probes for a changed relay-assigned ID during motion.
+-        if (id == 0 || cfg.remote_peds || now.duration_since(last_state_sent) > Duration::from_secs(2))
+-            && now >= next_hello
+-        {
+-            socket.send(&hello)?;
+-            next_hello = now + Duration::from_secs(if id == 0 { 1 } else { 2 });
++        if !running(publisher.as_ref(), &mut seats) {
++            if id != 0 {
++                socket.send(&tagged(&Packet::new(id, Message::Bye), tag))?;
++            }
++            return Ok(());
++        }
++        // A successful UDP send is not an acknowledgement. Probe even while
++        // moving so a restarted relay can admit us without a game restart.
++        if id != 0 && now.duration_since(last_welcome) >= SILENCE {
++            id = 0;
++            // Invalidate old replies and ask for a fresh admission. Keep
++            // tag mode pinned even if a late untagged Welcome arrives.
++            probe.started = probe.started.saturating_add(1);
++            pending = None;
++            next_hello = now;
++            seats.reset();
++            clear_display(publisher);
++            log("relay silent; rejoining");
++        }
++        if now >= next_hello {
++            // Retries share one outstanding number, so an RTT longer than
++            // the retry interval cannot prevent an otherwise healthy join.
++            if pending.is_none_or(|sent| now.duration_since(sent) >= SILENCE) {
++                probe.number = probe.number.wrapping_add(1).max(1);
++                pending = Some(now);
++            }
++            socket.send(&probe.hello(&hello))?;
++            next_hello = now + if id == 0 { Duration::from_secs(1) } else { KEEPALIVE };
+         }
+         if id != 0 && now >= next_send {
+             next_send += period;
+@@ -277,12 +340,11 @@ fn network(cfg: &Config, image: Option<u64>) -> std::io::Result<()> {
+                         pos: p,
+                         vel,
+                         heading,
+-                        flags: 1,
++                        flags: 1 | seats.flags(now),
+                     };
+-                    socket.send(&Packet::new(id, Message::State(s)).encode())?;
++                    socket.send(&tagged(&Packet::new(id, Message::State(s)), tag))?;
+                     sent += 1;
+                     last_pos = Some(p);
+-                    last_state_sent = now;
+                 }
+                 None => unknown += 1,
+             }
+@@ -353,31 +415,55 @@ fn network(cfg: &Config, image: Option<u64>) -> std::io::Result<()> {
+             }
+         }
+         match recv_one(&socket, &mut buf) {
+-            Recv::Got(n, _) => match Packet::decode(&buf[..n]).map(|p| (p.sender, p.message)) {
++            Recv::Got(n, _) => match Packet::decode(&buf[..n]).map(|mut p| {
++                if let Message::State(s) = &mut p.message {
++                    *s = seats::network_state(*s);
++                }
++                (p.sender, p.message)
++            }) {
+                 Ok((0, Message::Welcome { id: mine })) if mine != 0 => {
+-                    if mine == id {
++                    if pending.is_none() { continue; }
++                    let Some(admission) = probe.reply(&buf[..n], tag != 0) else { continue };
++                    pending = None;
++                    last_welcome = Instant::now();
++                    if mine == id && admission == tag {
+                         continue; // keepalive answer
+                     }
+                     id = mine;
++                    tag = admission;
+                     remote = RemotePeer::default();
+-                    if let Some(publisher) = &mut publisher {
+-                        publisher.reset();
+-                    }
+-                    if let Ok(mut t) = crate::ghost::TARGET.lock() {
+-                        *t = None;
+-                    }
++                    seats.reset();
++                    clear_display(publisher);
++                    motion = Motion::default();
+                     next_send = Instant::now();
+                     log(&format!("joined as id {id}"));
+                 }
+-                Ok((_, Message::Refused { reason })) => {
++                Ok((0, Message::Refused { .. }))
++                    if pending.is_none() || probe.reply(&buf[..n], tag != 0).is_none() => {}
++                Ok((0, Message::Refused { reason: RefuseReason::Full })) => {
++                    pending = None;
++                    // A disconnected client's old address can occupy the last
++                    // slot until its lease expires. Do not terminate the worker.
++                    if id != 0 {
++                        id = 0;
++                        seats.reset();
++                        clear_display(publisher);
++                    }
++                    next_hello = now + KEEPALIVE;
++                }
++                Ok((0, Message::Refused { reason })) => {
+                     log(&format!("refused: {reason:?}"));
+                     return Ok(());
+                 }
+-                Ok((_, Message::Joined { id, name })) => {
++                // Validate before touching logs, sequence floors, replica
++                // generations, seat assignments, or the single ghost target.
++                Ok((_, _)) if id == 0 || traffic_tag(&buf[..n]) != Some(tag) => {}
++                Ok((0, Message::Joined { id, name })) => {
+                     log(&format!("+ {id} {}", printable(&name)))
+                 }
+-                Ok((who, Message::Bye)) if id != 0 && who != id => {
+-                    if let Some(publisher) = &mut publisher {
++                Ok((who, Message::Bye)) if id != 0 && who != 0 && who != id => {
++                    seats.forget(who);
++                    if let Some(publisher) = publisher.as_mut() {
+                         publisher.left(who);
+                     }
+                     if remote.left(who)
+@@ -387,15 +473,34 @@ fn network(cfg: &Config, image: Option<u64>) -> std::io::Result<()> {
+                     }
+                     log(&format!("- {who}"));
+                 }
+-                Ok((who, Message::State(s))) => {
++                Ok((who, Message::State(s))) if id != 0 && who == id && cfg.shared_car => {
++                    if seats.observe(s)
++                        && let Some(publisher) = publisher.as_mut()
++                    {
++                        publisher.revoke_old_seats(s);
++                        let received = Instant::now();
++                        if let Some(pair) = seats.take_pair(received) {
++                            seats.publish(publisher, pair, received);
++                        }
++                        for (peer, state) in seats.confirmations(received).into_iter().flatten() {
++                            publisher.confirm(peer, state);
++                        }
++                    }
++                }
++                Ok((who, Message::State(s))) if id != 0 && who != 0 && who != id => {
+                     heard += 1;
+-                    if id != 0 && who != id && let Some(publisher) = &mut publisher {
+-                        publisher.state(who, s);
++                    if let Some(publisher) = publisher.as_mut() {
++                        if cfg.shared_car {
++                            let received = Instant::now();
++                            if let Some(pair) = seats.incoming(who, s, received) {
++                                seats.publish(publisher, pair, received);
++                            }
++                        } else {
++                            publisher.state(who, s);
++                        }
+                     }
+                     // Only states the game can take reach the ghost (see acceptable_remote).
+-                    if id != 0
+-                        && who != id
+-                        && crate::ghost::enabled()
++                    if crate::ghost::enabled()
+                         && acceptable_remote(s.pos, s.vel, s.heading)
+                         && remote.accept(who, s.seq)
+                         && let Ok(mut t) = crate::ghost::TARGET.lock()
+@@ -436,3 +541,8 @@ mod tests {
+         assert!(peer.accept(2, 1));
+     }
+ }
++
++#[cfg(test)]
++mod loopback;
++#[cfg(test)]
++mod restart;
+diff --git a/crates/g6mp-client/src/win/loopback.rs b/crates/g6mp-client/src/win/loopback.rs
+new file mode 100644
+index 0000000..0351063
+--- /dev/null
++++ b/crates/g6mp-client/src/win/loopback.rs
+@@ -0,0 +1,493 @@
++//! Two independent Windows workers with synthetic input. No game is loaded.
++use super::*;
++use g6mp_proto::ride::{DRIVER, PASSENGER};
++use g6mp_relay::Relay;
++use std::net::SocketAddr;
++use std::process::{Child, Command};
++
++const WORKER: &str = "win::loopback::client_worker";
++const ROOM: &str = "loopback-test-only";
++
++#[test]
++#[ignore = "spawned in separate processes by two_native_workers_rejoin"]
++fn client_worker() {
++    let Ok(value) = std::env::var("G6MP_TEST_LOOPBACK") else {
++        return;
++    };
++    let addr: SocketAddr = value.parse().unwrap();
++    assert!(addr.ip().is_loopback());
++    let cfg = config::parse(&format!(
++        "relay={addr}\nsecret={ROOM}\nmode=circle\nremote_peds=on\nghost=off\nshared_car=on"
++    ))
++    .unwrap();
++    let start = Instant::now();
++    let mut first = None;
++    let mut moved = [false; 2];
++    let mut cleared = false;
++    let mut previous = None;
++    let drive = std::env::var("G6MP_TEST_ROLE").unwrap() == "driver";
++    // Only synthetic test data. The kit can replay each side through the
++    // C++ plugin without accessing any other process or a game installation.
++    let mut replay = std::env::var_os("G6MP_TEST_REPLAY_DIR").map(|dir| {
++        let file = if drive { "driver.vwr" } else { "passenger.vwr" };
++        std::fs::File::create_new(Path::new(&dir).join(file)).unwrap()
++    });
++    let mut captured = Vec::new();
++    let mut assigned = false;
++    let mut swapped = false;
++    let mut reset = false;
++    let mut paired_at = None;
++    let mut marker_ticks = [0u32; 2];
++    let mut marker_revisions = [None; 2];
++    network(
++        &cfg,
++        None,
++        &mut Some(Publisher::new().unwrap()),
++        |publisher, seats| {
++            let now = Instant::now();
++            seats.input("", now);
++            match seats.assignment() {
++                Some((0, 0)) if drive && !swapped => seats.input("1 driver", now),
++                Some((0, 1)) if !drive && !swapped => seats.input("1 passenger", now),
++                Some((role, 2)) => {
++                    assert_eq!(role, if drive { DRIVER } else { PASSENGER });
++                    assigned = true;
++                    let paired = *paired_at.get_or_insert(now);
++                    // Give each passenger several metres of movement before
++                    // handoff and outage, including low-speed steering.
++                    if drive && now.duration_since(paired) >= Duration::from_secs(3) {
++                        seats.input("2 switch", now);
++                    }
++                }
++                Some((role, 3)) => {
++                    assert_eq!(role, if drive { PASSENGER } else { DRIVER });
++                    swapped = true;
++                }
++                Some((0, 0)) if swapped => reset = true,
++                _ => {}
++            }
++            let sample = publisher
++                .expect("missing native mailbox")
++                .published_pose(|bytes| {
++                    for record in bytes[16..].chunks_exact(64) {
++                        let read = |s: &[u8]| u32::from_le_bytes(s.try_into().unwrap());
++                        if read(&record[..4]) != 1 {
++                            continue;
++                        }
++                        let flags = read(&record[28..32]);
++                        let revision = read(&record[24..28]);
++                        for (i, marker) in [seats::CONFIRMED_PASSENGER, seats::CONFIRMED_DRIVER]
++                            .into_iter()
++                            .enumerate()
++                        {
++                            if flags & marker != 0 && marker_revisions[i] != Some(revision) {
++                                marker_ticks[i] += 1;
++                                marker_revisions[i] = Some(revision);
++                            }
++                        }
++                    }
++                    if let Some(file) = &mut replay
++                        && bytes != captured
++                    {
++                        file.write_all(bytes).unwrap();
++                        captured.clear();
++                        captured.extend_from_slice(bytes);
++                    }
++                });
++            if let Some((peer, generation, seq, pos)) = sample {
++                let initial = *first.get_or_insert(generation);
++                let phase = usize::from(reset);
++                if reset {
++                    assert!(generation > initial, "rejoin must start a new lifetime");
++                }
++                if let Some((id, gen_no, last, point)) = previous
++                    && gen_no == generation
++                {
++                    assert_eq!(peer, id);
++                    assert!(seq >= last);
++                    moved[phase] |= seq > last && pos != point;
++                }
++                previous = Some((peer, generation, seq, pos));
++            } else if moved[0] && swapped && seats.assignment().is_none() {
++                cleared = true;
++            }
++            // Keep both workers present long enough for the other to sample.
++            start.elapsed() < Duration::from_secs(19)
++        },
++    )
++    .unwrap();
++    assert!(cleared, "stale peer survived an outage");
++    assert!(
++        assigned && swapped && reset,
++        "seat role or session reset lost"
++    );
++    assert_eq!(moved, [true, true], "both sessions must show movement");
++    assert!(
++        marker_ticks.iter().all(|&n| n >= 20),
++        "both local perspectives need several confirmed revisions: {marker_ticks:?}"
++    );
++}
++
++struct Workers(Vec<Child>);
++impl Drop for Workers {
++    fn drop(&mut self) {
++        for child in &mut self.0 {
++            if matches!(child.try_wait(), Ok(None)) {
++                let _ = child.kill();
++            }
++            let _ = child.wait();
++        }
++    }
++}
++
++#[test]
++fn two_native_workers_rejoin() {
++    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
++    socket
++        .set_read_timeout(Some(Duration::from_millis(50)))
++        .unwrap();
++    let mut workers = Workers(Vec::new());
++    for role in ["driver", "passenger"] {
++        workers.0.push(
++            Command::new(std::env::current_exe().unwrap())
++                .args(["--ignored", "--exact", WORKER])
++                .env("G6MP_TEST_ROLE", role)
++                .env(
++                    "G6MP_TEST_LOOPBACK",
++                    socket.local_addr().unwrap().to_string(),
++                )
++                .spawn()
++                .unwrap(),
++        );
++    }
++    let mut relay = Relay::new(secret_from(ROOM), 2).with_shared_car();
++    let start = Instant::now();
++    let mut first_pair = None;
++    let mut restarted = false;
++    let mut busy = true;
++    let mut departures = 0;
++    let mut buf = [0; MAX_DATAGRAM];
++    while start.elapsed() < Duration::from_secs(23) {
++        if workers
++            .0
++            .iter_mut()
++            .all(|c| c.try_wait().unwrap().is_some())
++        {
++            break;
++        }
++        let Recv::Got(n, from) = recv_one(&socket, &mut buf) else {
++            continue;
++        };
++        let now = Instant::now();
++        if busy {
++            busy = false;
++            let packet = Packet::new(
++                0,
++                Message::Refused {
++                    reason: RefuseReason::Full,
++                },
++            );
++            socket.send_to(&packet.encode(), from).unwrap();
++            continue;
++        }
++        if let Some(connected) = first_pair {
++            let elapsed = now.duration_since(connected);
++            if elapsed >= Duration::from_secs(7) && !restarted {
++                // Lose a full round of heartbeats and erase the relay state.
++                if elapsed < Duration::from_millis(13500) {
++                    continue;
++                }
++                relay = Relay::new(secret_from(ROOM), 2).with_shared_car();
++                restarted = true;
++            }
++        }
++        let count = relay.player_count();
++        for (to, bytes) in relay.receive(from, &buf[..n], now) {
++            socket.send_to(&bytes, to).unwrap();
++        }
++        if relay.player_count() == 2 {
++            first_pair.get_or_insert(now);
++        }
++        if restarted && relay.player_count() < count {
++            departures += 1;
++        }
++    }
++    for child in &mut workers.0 {
++        assert!(child.try_wait().unwrap().expect("worker timeout").success());
++    }
++    assert!(restarted);
++    assert_eq!(departures, 2);
++    assert_eq!(relay.player_count(), 0);
++}
++
++const SKEW_WORKER: &str = "win::loopback::skew_worker";
++
++#[test]
++#[ignore = "spawned in separate processes by two_native_workers_skew_loss_and_switch_retries"]
++fn skew_worker() {
++    let Ok(value) = std::env::var("G6MP_TEST_SKEW") else {
++        return;
++    };
++    let addr: SocketAddr = value.parse().unwrap();
++    assert!(addr.ip().is_loopback());
++    let drive = std::env::var("G6MP_TEST_ROLE").unwrap() == "driver";
++    let cfg = config::parse(&format!(
++        "relay={addr}\nsecret={ROOM}\nmode=circle\nremote_peds=on\nghost=off\nshared_car=on"
++    ))
++    .unwrap();
++    let mut replay = std::env::var_os("G6MP_TEST_REPLAY_DIR").map(|dir| {
++        let file = if drive {
++            "skew-driver.vwt"
++        } else {
++            "skew-passenger.vwt"
++        };
++        std::fs::File::create_new(Path::new(&dir).join(file)).unwrap()
++    });
++    let start = Instant::now();
++    let mut captured = Vec::new();
++    let mut last_tick = 0;
++    let mut paired = None;
++    let mut settled = None;
++    let mut swapped = false;
++    let mut counts = [0u32; 2];
++    let mut last_marker = [None; 2];
++    let mut last_pose = [None; 2];
++    let mut moved = [false; 2];
++    network(
++        &cfg,
++        None,
++        &mut Some(Publisher::new().unwrap()),
++        |publisher, seats| {
++            let now = Instant::now();
++            seats.input("", now);
++            match seats.assignment() {
++                Some((0, 0)) if drive && !swapped => seats.input("1 driver", now),
++                Some((0, 1)) if !drive && !swapped => seats.input("1 passenger", now),
++                Some((role, 2)) => {
++                    assert_eq!(role, if drive { DRIVER } else { PASSENGER });
++                    let since = *paired.get_or_insert(now);
++                    if drive && now.duration_since(since) >= Duration::from_secs(2) {
++                        seats.input("2 switch", now);
++                    }
++                }
++                Some((role, 3)) => {
++                    assert_eq!(role, if drive { PASSENGER } else { DRIVER });
++                    swapped = true;
++                    settled.get_or_insert(now);
++                }
++                Some((_, epoch)) if start.elapsed() < Duration::from_millis(6750) => {
++                    assert!(epoch <= 3, "a delayed switch changed the seats twice")
++                }
++                _ => {}
++            }
++            publisher.unwrap().published_pose(|bytes| {
++                let read = |s: &[u8]| u32::from_le_bytes(s.try_into().unwrap());
++                for record in bytes[16..].chunks_exact(64) {
++                    if read(&record[..4]) != 1 {
++                        continue;
++                    }
++                    let flags = read(&record[28..32]);
++                    let epoch = g6mp_proto::ride::epoch(flags);
++                    let seq = read(&record[24..28]);
++                    if swapped && epoch < 3 {
++                        assert_eq!(
++                            flags & (seats::CONFIRMED_PASSENGER | seats::CONFIRMED_DRIVER),
++                            0,
++                            "a prior seat remained authorized after the local handoff"
++                        );
++                    }
++                    let pos: [f32; 3] = std::array::from_fn(|i| {
++                        f32::from_bits(read(&record[32 + 4 * i..36 + 4 * i]))
++                    });
++                    if (2..=3).contains(&epoch) {
++                        let index = usize::from(epoch == 3);
++                        if let Some((old_seq, old_pos)) = last_pose[index] {
++                            moved[index] |= seq > old_seq && pos != old_pos;
++                        }
++                        last_pose[index] = Some((seq, pos));
++                        for (i, marker) in [seats::CONFIRMED_PASSENGER, seats::CONFIRMED_DRIVER]
++                            .into_iter()
++                            .enumerate()
++                        {
++                            if flags & marker != 0 && last_marker[i] != Some(seq) {
++                                counts[i] += 1;
++                                last_marker[i] = Some(seq);
++                            }
++                        }
++                    }
++                    if start.elapsed() < Duration::from_millis(6750)
++                        && settled
++                            .is_some_and(|t| now.duration_since(t) >= Duration::from_millis(250))
++                    {
++                        assert_eq!(epoch, 3, "old assignment survived the settled handoff");
++                        assert_eq!(
++                            flags & g6mp_proto::ride::COMMAND,
++                            if drive { DRIVER } else { PASSENGER }
++                        );
++                    }
++                }
++                // Timed fixture only: record the observation clock separately
++                // from the original receipt clock used by the native plugin.
++                let tick = crate::mailbox::windows::tick_ms();
++                if let Some(file) = &mut replay
++                    && (bytes != captured || tick.saturating_sub(last_tick) >= 16)
++                {
++                    file.write_all(bytes).unwrap();
++                    file.write_all(&tick.to_le_bytes()).unwrap();
++                    last_tick = tick;
++                    captured.clear();
++                    captured.extend_from_slice(bytes);
++                }
++            });
++            start.elapsed() < Duration::from_secs(7)
++        },
++    )
++    .unwrap();
++    assert!(
++        swapped && moved == [true, true],
++        "skew worker {drive}: swapped={swapped} moved={moved:?} counts={counts:?}"
++    );
++    assert!(
++        counts.iter().all(|&n| n >= 15),
++        "skew worker {drive}: confirmed passenger/driver revisions {counts:?}, expected at least 15 each"
++    );
++    println!(
++        "skew worker initial_driver={drive}: confirmed passenger/driver revisions={counts:?}, motion epochs={moved:?}"
++    );
++}
++
++#[test]
++fn two_native_workers_skew_loss_and_switch_retries() {
++    use g6mp_proto::ride::{COMMAND, SWITCH, epoch};
++    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
++    socket
++        .set_read_timeout(Some(Duration::from_millis(5)))
++        .unwrap();
++    let mut workers = Workers(Vec::new());
++    for role in ["driver", "passenger"] {
++        workers.0.push(
++            Command::new(std::env::current_exe().unwrap())
++                .args(["--ignored", "--exact", SKEW_WORKER, "--nocapture"])
++                .env("G6MP_TEST_ROLE", role)
++                .env("G6MP_TEST_SKEW", socket.local_addr().unwrap().to_string())
++                .spawn()
++                .unwrap(),
++        );
++    }
++    let mut relay = Relay::new(secret_from(ROOM), 2).with_shared_car();
++    let start = Instant::now();
++    let mut revision = 0u32;
++    let mut dropped_switch = false;
++    let mut switch_retries = 0;
++    let mut switch_replays = Vec::new();
++    let mut delayed: Vec<(u32, SocketAddr, Vec<u8>, bool)> = Vec::new();
++    let mut scheduled = 0usize;
++    let mut delivered_delays = 0usize;
++    let mut dropped_legs = 0usize;
++    let mut epochs = std::collections::BTreeSet::new();
++    let mut buf = [0; MAX_DATAGRAM];
++    while start.elapsed() < Duration::from_secs(8) {
++        if workers
++            .0
++            .iter_mut()
++            .all(|c| c.try_wait().unwrap().is_some())
++        {
++            break;
++        }
++        let now = Instant::now();
++        let mut input = Vec::new();
++        if let Recv::Got(n, from) = recv_one(&socket, &mut buf) {
++            let bytes = buf[..n].to_vec();
++            let packet = Packet::decode(&bytes).unwrap();
++            if matches!(packet.message, Message::State(s) if s.flags & COMMAND == SWITCH) {
++                if !dropped_switch {
++                    dropped_switch = true;
++                    // The original request arrives only after its retry, twice.
++                    switch_replays.push((now + Duration::from_millis(200), from, bytes.clone()));
++                    switch_replays.push((now + Duration::from_millis(400), from, bytes));
++                } else {
++                    switch_retries += 1;
++                    input.push((from, bytes));
++                }
++            } else {
++                input.push((from, bytes));
++            }
++        }
++        let mut i = 0;
++        while i < switch_replays.len() {
++            if switch_replays[i].0 <= now {
++                let (_, from, bytes) = switch_replays.remove(i);
++                input.push((from, bytes));
++            } else {
++                i += 1;
++            }
++        }
++        for (from, bytes) in input {
++            let departing = matches!(Packet::decode(&bytes).unwrap().message, Message::Bye);
++            let out = relay.receive(from, &bytes, Instant::now());
++            for (_, bytes) in &out {
++                if let Message::State(s) = Packet::decode(bytes).unwrap().message {
++                    revision = revision.max(s.seq);
++                    if !departing && relay.player_count() == 2 {
++                        epochs.insert(epoch(s.flags));
++                    }
++                }
++            }
++            for (to, bytes) in out {
++                let packet = Packet::decode(&bytes).unwrap();
++                if let Message::State(state) = packet.message
++                    && (2..=3).contains(&epoch(state.flags))
++                {
++                    let is_passenger = state.flags & COMMAND == PASSENGER;
++                    // Same revision schedules are shared by both recipients.
++                    // Drop alternating legs at two coprime deterministic periods.
++                    if (is_passenger && state.seq % 9 == 0)
++                        || (!is_passenger && state.seq % 11 == 0)
++                    {
++                        dropped_legs += 1;
++                        continue;
++                    }
++                    if is_passenger {
++                        let lag = 3 + state.seq % 2;
++                        delayed.push((state.seq + lag, to, bytes, state.seq % 5 == 0));
++                        scheduled += 1;
++                        continue;
++                    }
++                }
++                socket.send_to(&bytes, to).unwrap();
++            }
++        }
++        let mut i = 0;
++        while i < delayed.len() {
++            if delayed[i].0 <= revision {
++                let (_, to, bytes, duplicate) = delayed.remove(i);
++                socket.send_to(&bytes, to).unwrap();
++                if duplicate {
++                    socket.send_to(&bytes, to).unwrap();
++                }
++                delivered_delays += 1;
++            } else {
++                i += 1;
++            }
++        }
++    }
++    for child in &mut workers.0 {
++        assert!(
++            child
++                .try_wait()
++                .unwrap()
++                .expect("skew worker exceeded deadline")
++                .success()
++        );
++    }
++    assert!(dropped_switch && switch_retries > 0 && switch_replays.is_empty());
++    assert!(scheduled > 30 && delivered_delays > 30 && dropped_legs > 0);
++    assert!(
++        epochs.contains(&2) && epochs.contains(&3) && epochs.iter().all(|&e| e <= 3),
++        "exactly one switch: {epochs:?}"
++    );
++    assert_eq!(relay.player_count(), 0);
++    println!(
++        "skew relay: delayed={delivered_delays}/{scheduled}, dropped legs={dropped_legs}, switch retries={switch_retries}, epochs={epochs:?}"
++    );
++}
+diff --git a/crates/g6mp-client/src/win/restart.rs b/crates/g6mp-client/src/win/restart.rs
+new file mode 100644
+index 0000000..ac35f9e
+--- /dev/null
++++ b/crates/g6mp-client/src/win/restart.rs
+@@ -0,0 +1,360 @@
++//! Rapid relay replacement on one UDP endpoint, with opaque old-relay replay.
++//! One production Windows network worker and one synthetic legacy peer; no game.
++use super::*;
++use g6mp_relay::{Out, Relay};
++use std::net::SocketAddr;
++use std::process::{Child, Command};
++
++const WORKER: &str = "win::restart::restart_worker";
++const ROOM: &str = "rapid-restart-test-only";
++
++#[test]
++fn delayed_welcome_survives_retry() {
++    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
++    socket.set_nonblocking(true).unwrap();
++    let addr = socket.local_addr().unwrap();
++    let cfg = config::parse(&format!(
++        "relay={addr}\nsecret={ROOM}\nmode=circle\nghost=off"
++    ))
++    .unwrap();
++    let mut relay = Relay::new(secret_from(ROOM), 2);
++    let mut buf = [0; MAX_DATAGRAM];
++    let start = Instant::now();
++    let mut first = None;
++    let mut attempts = 0;
++    let mut moving = false;
++    network(&cfg, None, &mut None, |_, _| {
++        if let Recv::Got(n, from) = recv_one(&socket, &mut buf) {
++            let out = relay.receive(from, &buf[..n], Instant::now());
++            match Packet::decode(&buf[..n]).unwrap().message {
++                Message::Hello { .. } => {
++                    attempts += 1;
++                    if attempts == 1 {
++                        first = Some((from, out));
++                    }
++                }
++                Message::State(_) => {
++                    moving = true;
++                    return false;
++                }
++                _ => {}
++            }
++        }
++        // Deliver only the first reply and only after seeing a retry.
++        if attempts >= 2
++            && start.elapsed() >= Duration::from_millis(1200)
++            && let Some((from, out)) = first.take()
++        {
++            send_worker(&socket, from, out);
++        }
++        start.elapsed() < Duration::from_secs(3)
++    })
++    .unwrap();
++    assert!(attempts >= 2 && first.is_none());
++    assert!(
++        moving,
++        "first reply was discarded after {attempts} requests"
++    );
++}
++
++struct Worker(Child);
++impl Drop for Worker {
++    fn drop(&mut self) {
++        if matches!(self.0.try_wait(), Ok(None)) {
++            let _ = self.0.kill();
++        }
++        let _ = self.0.wait();
++    }
++}
++
++#[test]
++#[ignore = "spawned by rapid_restart_reused_ids"]
++fn restart_worker() {
++    let Ok(value) = std::env::var("G6MP_TEST_RAPID_RESTART") else {
++        return;
++    };
++    let addr: SocketAddr = value.parse().unwrap();
++    assert!(addr.ip().is_loopback());
++    let cfg = config::parse(&format!(
++        "relay={addr}\nsecret={ROOM}\nmode=circle\nremote_peds=on\nghost=off"
++    ))
++    .unwrap();
++    let start = Instant::now();
++    let mut old = None;
++    let mut replacement = None;
++    let mut last = None;
++    let mut new_samples = 0;
++    let mut moved = false;
++    network(
++        &cfg,
++        None,
++        &mut Some(Publisher::new().unwrap()),
++        |publisher, _| {
++            let sample = publisher.unwrap().published_pose(|_| {});
++            if let Some((id, generation, seq, pos)) = sample {
++                assert_eq!(id, 1, "synthetic peer's numeric ID changed");
++                if pos[0] >= 1000. {
++                    assert!(
++                        replacement.is_none(),
++                        "old relay's delayed state moved the reused peer: {seq} {pos:?}"
++                    );
++                    assert!(seq >= 1_000_000);
++                    old.get_or_insert((generation, seq));
++                } else {
++                    assert!(
++                        (200. ..400.).contains(&pos[0]),
++                        "unexpected replacement position {pos:?}"
++                    );
++                    let (old_generation, old_seq) = old.expect("never observed old relay state");
++                    assert!(
++                        generation > old_generation,
++                        "same numeric IDs did not reset mailbox generation"
++                    );
++                    assert!(
++                        seq < old_seq && seq < 10_000,
++                        "new relay inherited old sequence watermark"
++                    );
++                    let expected = *replacement.get_or_insert(generation);
++                    assert_eq!(
++                        generation, expected,
++                        "old Welcome reset the replacement connection"
++                    );
++                    if let Some((previous_seq, previous_pos)) = last {
++                        assert!(
++                            seq >= previous_seq,
++                            "delayed relay state rolled sequence back"
++                        );
++                        if seq > previous_seq {
++                            new_samples += 1;
++                            moved |= pos != previous_pos;
++                        }
++                    }
++                    last = Some((seq, pos));
++                }
++            } else {
++                assert!(
++                    replacement.is_none(),
++                    "old Bye removed a live replacement peer"
++                );
++            }
++            start.elapsed() < Duration::from_secs(6)
++        },
++    )
++    .unwrap();
++    assert!(
++        old.is_some() && replacement.is_some() && moved && new_samples >= 30,
++        "rapid restart stalled: old={old:?}, replacement={replacement:?}, moving={moved}, new samples={new_samples}"
++    );
++    println!(
++        "rapid restart worker: peer ID=1 reused; old={old:?}, replacement generation={replacement:?}, advancing replacement samples={new_samples}, moved={moved}"
++    );
++}
++
++fn peer_state(seq: u32, x: f32) -> Vec<u8> {
++    Packet::new(
++        1,
++        Message::State(PlayerState {
++            seq,
++            time_ms: seq.wrapping_mul(50),
++            pos: [x, 300., 2.],
++            vel: [2., 0., 0.],
++            flags: 1,
++            ..Default::default()
++        }),
++    )
++    .encode()
++}
++
++fn send_worker(socket: &UdpSocket, address: SocketAddr, out: Out) {
++    for (to, bytes) in out {
++        if to == address {
++            socket.send_to(&bytes, to).unwrap();
++        }
++    }
++}
++
++#[test]
++fn rapid_restart_reused_ids() {
++    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
++    socket
++        .set_read_timeout(Some(Duration::from_millis(5)))
++        .unwrap();
++    // This socket reserves an independent legacy peer address. Its untagged
++    // inputs go through Relay::receive; all worker traffic uses the real socket.
++    let legacy = UdpSocket::bind("127.0.0.1:0").unwrap();
++    let legacy_addr = legacy.local_addr().unwrap();
++    let hello = Packet::new(
++        0,
++        Message::Hello {
++            secret: secret_from(ROOM),
++            name: "legacy-peer".into(),
++        },
++    )
++    .encode();
++    let mut relay = Relay::new(secret_from(ROOM), 2);
++    let first = relay.receive(legacy_addr, &hello, Instant::now());
++    assert!(first.iter().any(|(_, bytes)| matches!(
++        Packet::decode(bytes).unwrap().message,
++        Message::Welcome { id: 1 }
++    )));
++    let mut worker = Worker(
++        Command::new(std::env::current_exe().unwrap())
++            .args(["--ignored", "--exact", WORKER, "--nocapture"])
++            .env(
++                "G6MP_TEST_RAPID_RESTART",
++                socket.local_addr().unwrap().to_string(),
++            )
++            .spawn()
++            .unwrap(),
++    );
++    let start = Instant::now();
++    let mut worker_addr = None;
++    let mut welcomes = Vec::new();
++    let mut old_state = None;
++    let mut old_bye = None;
++    let mut old_welcome = None;
++    let mut hellos = 0;
++    let mut restarted = None;
++    let mut injected = 0;
++    let mut last_injection = None;
++    let mut next_sample = start;
++    let mut old_seq = 1_000_000;
++    let mut new_seq = 0u32;
++    let mut buf = [0; MAX_DATAGRAM];
++    while start.elapsed() < Duration::from_secs(7) {
++        if worker.0.try_wait().unwrap().is_some() {
++            break;
++        }
++        if let Recv::Got(n, from) = recv_one(&socket, &mut buf) {
++            let bytes = buf[..n].to_vec();
++            assert_eq!(
++                *worker_addr.get_or_insert(from),
++                from,
++                "worker changed UDP endpoint"
++            );
++            let incoming = Packet::decode(&bytes).unwrap();
++            if matches!(incoming.message, Message::Hello { .. }) {
++                hellos += 1;
++            }
++            let out = relay.receive(from, &bytes, Instant::now());
++            for (to, bytes) in &out {
++                if *to == from
++                    && let Message::Welcome { id } = Packet::decode(bytes).unwrap().message
++                {
++                    welcomes.push(id);
++                    if restarted.is_none() {
++                        old_welcome = Some(bytes.clone());
++                    }
++                }
++            }
++            // Hold the last old Welcome. The new relay will answer the
++            // very same probe first, so checking only the probe is not enough.
++            let replace = hellos == 2
++                && restarted.is_none()
++                && matches!(incoming.message, Message::Hello { .. });
++            if !replace {
++                send_worker(&socket, from, out);
++            }
++            if replace {
++                assert!(
++                    start.elapsed() < Duration::from_secs(5),
++                    "replacement must precede the silence threshold"
++                );
++                assert!(
++                    old_state.is_some(),
++                    "no old state captured before replacement"
++                );
++                // Capture the actual old-relay Bye, but hold it for replay.
++                let out = relay.receive(
++                    legacy_addr,
++                    &Packet::new(1, Message::Bye).encode(),
++                    Instant::now(),
++                );
++                old_bye = out
++                    .into_iter()
++                    .find_map(|(to, bytes)| (to == from).then_some(bytes));
++                relay = Relay::new(secret_from(ROOM), 2);
++                let admitted = relay.receive(legacy_addr, &hello, Instant::now());
++                assert!(admitted.iter().any(|(_, bytes)| matches!(
++                    Packet::decode(bytes).unwrap().message,
++                    Message::Welcome { id: 1 }
++                )));
++                // Re-admit on the same keepalive, same socket and numeric ID.
++                let out = relay.receive(from, &bytes, Instant::now());
++                for (to, bytes) in &out {
++                    if *to == from
++                        && let Message::Welcome { id } = Packet::decode(bytes).unwrap().message
++                    {
++                        welcomes.push(id);
++                    }
++                }
++                send_worker(&socket, from, out);
++                restarted = Some(Instant::now());
++                next_sample = Instant::now();
++            }
++        }
++        let now = Instant::now();
++        if let Some(address) = worker_addr {
++            if now >= next_sample {
++                next_sample = now + Duration::from_millis(50);
++                let input = if restarted.is_some() {
++                    new_seq += 1;
++                    peer_state(new_seq, 200. + new_seq as f32 * 0.1)
++                } else {
++                    old_seq += 1;
++                    peer_state(old_seq, 1000. + (old_seq - 1_000_000) as f32 * 0.1)
++                };
++                let out = relay.receive(legacy_addr, &input, now);
++                if restarted.is_none() {
++                    for (to, bytes) in &out {
++                        if *to == address
++                            && matches!(Packet::decode(bytes).unwrap().message, Message::State(_))
++                        {
++                            old_state = Some(bytes.clone());
++                        }
++                    }
++                }
++                send_worker(&socket, address, out);
++            }
++            if restarted.is_some_and(|t| {
++                now.duration_since(t) >= Duration::from_millis(200)
++                    && now.duration_since(t) < Duration::from_millis(3300)
++            }) && last_injection
++                .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(100))
++            {
++                // Byte-for-byte captures: never construct, parse or alter the
++                // relay's connection tags or assume how they are encoded.
++                for datagram in [&old_welcome, &old_state, &old_bye] {
++                    socket
++                        .send_to(
++                            datagram.as_ref().expect("old relay capture missing"),
++                            address,
++                        )
++                        .unwrap();
++                }
++                injected += 1;
++                last_injection = Some(now);
++            }
++        }
++    }
++    assert!(
++        worker
++            .0
++            .try_wait()
++            .unwrap()
++            .expect("restart worker exceeded deadline")
++            .success()
++    );
++    assert!(
++        restarted.is_some() && injected >= 20,
++        "restart/replay was not exercised"
++    );
++    assert!(
++        welcomes.len() >= 3 && welcomes.iter().all(|&id| id == 2),
++        "worker ID must be reissued unchanged: {welcomes:?}"
++    );
++    println!(
++        "rapid restart relay: endpoint={}, reused worker IDs={welcomes:?}, injected old Welcome/State/Bye batches={injected}, replacement samples={new_seq}",
++        socket.local_addr().unwrap()
++    );
++}
+diff --git a/crates/g6mp-client/src/win/seats.rs b/crates/g6mp-client/src/win/seats.rs
+new file mode 100644
+index 0000000..cc76428
+--- /dev/null
++++ b/crates/g6mp-client/src/win/seats.rs
+@@ -0,0 +1,826 @@
++//! Opt-in private room controls. Role changes only come from a newer self
++//! echo. The operator file is an input for native testing, never a save.
++use super::{Duration, Instant, Path, PlayerState, acceptable_remote, log};
++use g6mp_proto::ride::*;
++
++/// Local mailbox confirmation only. Never trusted from a network packet.
++pub(super) const CONFIRMED_PASSENGER: u32 = 1u32 << 31;
++pub(super) const CONFIRMED_DRIVER: u32 = 1u32 << 30;
++
++// A driver and passenger can each generate 60 revisions/s. Keep one
++// quarter-second of each leg, keyed by revision, within one assignment.
++const WINDOW: usize = 32;
++const FRESH: Duration = Duration::from_millis(250);
++
++#[derive(Clone, Copy)]
++pub(super) struct Delivery {
++    pub(super) id: u32,
++    pub(super) state: PlayerState,
++    pub(super) received: Instant,
++}
++
++fn opposite(own: u32, other: u32) -> bool {
++    matches!((own, other), (DRIVER, PASSENGER) | (PASSENGER, DRIVER))
++}
++
++pub(super) fn network_state(mut state: PlayerState) -> PlayerState {
++    state.flags &= !(CONFIRMED_PASSENGER | CONFIRMED_DRIVER);
++    state
++}
++
++#[derive(Clone, Copy)]
++struct DriverProgress {
++    id: u32,
++    epoch: u16,
++    time_ms: u32,
++    progressed_at: Instant,
++    advanced: bool,
++}
++
++#[derive(Default)]
++pub(super) struct Seats {
++    last: Option<u32>,
++    epoch: u16,
++    role: u32,
++    command: Option<(u32, Instant)>,
++    seen: Option<u64>,
++    next_poll: Option<Instant>,
++    echoes: [Option<(PlayerState, Instant)>; WINDOW],
++    echo_cursor: usize,
++    waiting: [Option<Delivery>; WINDOW],
++    wait_cursor: usize,
++    // Retain the sequence boundary even after consuming or evicting a leg.
++    // A delayed duplicate cannot become fresh again after its self echo.
++    last_buffered: Option<(u32, u32)>,
++    // Only states already accepted by Publisher's bounded Peers enter here.
++    pending: [Option<(u32, PlayerState, Instant)>; 8],
++    driver_progress: Option<DriverProgress>,
++}
++
++impl Seats {
++    pub(super) fn reset(&mut self) {
++        // Skip any request left behind by the prior session.
++        *self = Self::default();
++    }
++
++    pub(super) fn observe(&mut self, state: PlayerState) -> bool {
++        self.observe_at(state, Instant::now())
++    }
++
++    fn observe_at(&mut self, state: PlayerState, now: Instant) -> bool {
++        let new_role = state.flags & COMMAND;
++        if !matches!(new_role, 0 | DRIVER | PASSENGER)
++            || !acceptable_remote(state.pos, state.vel, state.heading)
++            || self
++                .last
++                .is_some_and(|s| state.seq.wrapping_sub(s) as i32 <= 0)
++        {
++            return false;
++        }
++        let new_epoch = epoch(state.flags);
++        if new_epoch != self.epoch || new_role != self.role || new_role != PASSENGER {
++            self.driver_progress = None;
++        }
++        if self.last.is_none() || new_epoch != self.epoch || new_role != self.role {
++            self.echoes.fill(None);
++            self.waiting.fill(None);
++            self.last_buffered = None;
++            self.command = None;
++            self.epoch = new_epoch;
++            self.role = new_role;
++            let label = match new_role {
++                DRIVER => "driver",
++                PASSENGER => "passenger",
++                _ => "on foot",
++            };
++            log(&format!("shared car: {label}, epoch {new_epoch}"));
++        }
++        self.last = Some(state.seq);
++        if new_role != 0 {
++            self.echoes[self.echo_cursor] = Some((state, now));
++            self.echo_cursor = (self.echo_cursor + 1) % WINDOW;
++        }
++        true
++    }
++
++    // An early peer leg must not displace a confirmed sample until its
++    // matching echo arrives. Positions on foot and seat transitions still
++    // go straight through, so a role change can retire a replica immediately.
++    pub(super) fn incoming(
++        &mut self,
++        id: u32,
++        state: PlayerState,
++        now: Instant,
++    ) -> Option<Delivery> {
++        let mut packet = Delivery {
++            id,
++            state,
++            received: now,
++        };
++        let role = state.flags & COMMAND;
++        if !matches!(role, DRIVER | PASSENGER) {
++            return Some(packet);
++        }
++        let Some(last) = self.last else {
++            return Some(packet);
++        };
++        let ahead = state.seq.wrapping_sub(last) as i32 > 0;
++        if epoch(state.flags) != self.epoch {
++            return ahead.then_some(packet);
++        }
++        if !opposite(self.role, role) {
++            return Some(packet);
++        }
++        if self
++            .last_buffered
++            .is_some_and(|(who, seq)| who == id && state.seq.wrapping_sub(seq) as i32 <= 0)
++        {
++            return None;
++        }
++        if !ahead {
++            packet.received = self.pair_time(state, now)?;
++            return Some(packet);
++        }
++        if acceptable_remote(state.pos, state.vel, state.heading) {
++            self.last_buffered = Some((id, state.seq));
++            self.waiting[self.wait_cursor] = Some(packet);
++            self.wait_cursor = (self.wait_cursor + 1) % WINDOW;
++        }
++        None
++    }
++
++    // Only an accepted self echo can drain a queued revision. Late copies
++    // never refresh the first arrival, nor can a different revision match.
++    pub(super) fn take_pair(&mut self, now: Instant) -> Option<Delivery> {
++        let last = self.last?;
++        let index = self
++            .waiting
++            .iter()
++            .position(|slot| slot.is_some_and(|packet| packet.state.seq == last))?;
++        let packet = self.waiting[index].take()?;
++        (now.saturating_duration_since(packet.received) < FRESH
++            && self.matches_pair(packet.state, now))
++        .then_some(packet)
++    }
++
++    pub(super) fn publish(
++        &mut self,
++        publisher: &mut super::Publisher,
++        packet: Delivery,
++        now: Instant,
++    ) {
++        let age = now.saturating_duration_since(packet.received);
++        if age >= FRESH {
++            return;
++        }
++        let local = self.publisher_state(true, packet.id, packet.state, now);
++        if publisher.state_aged(packet.id, local, age) {
++            self.remember(packet.id, packet.state, packet.received);
++        }
++    }
++
++    pub(super) fn remember(&mut self, id: u32, state: PlayerState, now: Instant) {
++        if !matches!(state.flags & COMMAND, DRIVER | PASSENGER) {
++            self.forget(id);
++            return;
++        }
++        let index = self
++            .pending
++            .iter()
++            .position(|p| p.is_some_and(|p| p.0 == id))
++            .or_else(|| self.pending.iter().position(Option::is_none))
++            .unwrap_or_else(|| {
++                self.pending
++                    .iter()
++                    .enumerate()
++                    .min_by_key(|(_, p)| p.unwrap().2)
++                    .unwrap()
++                    .0
++            });
++        self.pending[index] = Some((id, state, now));
++        if state.flags & COMMAND == DRIVER && self.matches_pair(state, now) {
++            self.record_driver_progress(id, state, now);
++        }
++    }
++
++    pub(super) fn forget(&mut self, id: u32) {
++        for slot in &mut self.waiting {
++            if slot.is_some_and(|p| p.id == id) {
++                *slot = None;
++            }
++        }
++        if self.driver_progress.is_some_and(|p| p.id == id) {
++            self.driver_progress = None;
++        }
++        for p in &mut self.pending {
++            if p.is_some_and(|p| p.0 == id) {
++                *p = None;
++            }
++        }
++    }
++
++    pub(super) fn confirmations(&mut self, now: Instant) -> [Option<(u32, PlayerState)>; 8] {
++        let pending = self.pending;
++        pending.map(|p| {
++            p.and_then(|(id, state, received)| {
++                if self.last != Some(state.seq) || now.saturating_duration_since(received) >= FRESH
++                {
++                    return None;
++                }
++                if state.flags & COMMAND == DRIVER && self.matches_pair(state, now) {
++                    self.record_driver_progress(id, state, received);
++                }
++                let confirmed = self.publisher_state(true, id, state, now);
++                (confirmed.flags & (CONFIRMED_PASSENGER | CONFIRMED_DRIVER) != 0)
++                    .then_some((id, confirmed))
++            })
++        })
++    }
++
++    pub(super) fn publisher_state(
++        &self,
++        enabled: bool,
++        id: u32,
++        mut state: PlayerState,
++        now: Instant,
++    ) -> PlayerState {
++        // Pure candidate calculation. Only Peers-accepted paired samples may
++        // commit driver-clock progression through remember/confirmations.
++        if enabled && self.matches_pair(state, now) {
++            state.flags |= if state.flags & COMMAND == DRIVER {
++                if self.driver_is_progressing(id, state, now) {
++                    CONFIRMED_DRIVER
++                } else {
++                    0
++                }
++            } else {
++                CONFIRMED_PASSENGER
++            };
++        }
++        state
++    }
++
++    fn matches_pair(&self, state: PlayerState, now: Instant) -> bool {
++        self.pair_time(state, now).is_some()
++    }
++
++    fn pair_time(&self, state: PlayerState, now: Instant) -> Option<Instant> {
++        self.echoes.iter().flatten().find_map(|&(own, received)| {
++            (own.seq == state.seq
++                && now.saturating_duration_since(received) < FRESH
++                && opposite(own.flags & COMMAND, state.flags & COMMAND)
++                && acceptable_remote(state.pos, state.vel, state.heading)
++                && epoch(own.flags) == epoch(state.flags)
++                && own.time_ms == state.time_ms
++                && own.pos == state.pos
++                && own.vel == state.vel
++                && own.heading == state.heading)
++                .then_some(received)
++        })
++    }
++
++    fn driver_is_progressing(&self, id: u32, state: PlayerState, now: Instant) -> bool {
++        self.driver_progress.is_some_and(|progress| {
++            if progress.id != id || progress.epoch != epoch(state.flags) {
++                return false;
++            }
++            let delta = state.time_ms.wrapping_sub(progress.time_ms) as i32;
++            delta > 0
++                || (delta == 0
++                    && progress.advanced
++                    && now.saturating_duration_since(progress.progressed_at)
++                        < Duration::from_millis(250))
++        })
++    }
++
++    fn record_driver_progress(&mut self, id: u32, state: PlayerState, now: Instant) {
++        let epoch = epoch(state.flags);
++        if self
++            .driver_progress
++            .is_none_or(|p| p.id != id || p.epoch != epoch)
++        {
++            // First pair, including a parked handoff, establishes a baseline.
++            self.driver_progress = Some(DriverProgress {
++                id,
++                epoch,
++                time_ms: state.time_ms,
++                progressed_at: now,
++                advanced: false,
++            });
++            return;
++        }
++        let progress = self.driver_progress.as_mut().unwrap();
++        let delta = state.time_ms.wrapping_sub(progress.time_ms) as i32;
++        if delta < 0 && !progress.advanced {
++            // A handoff's parked timestamp may belong to the previous driver's
++            // longer-lived client. Rebase without granting motion authority;
++            // the new driver's clock must subsequently advance from here.
++            progress.time_ms = state.time_ms;
++        } else if delta > 0 {
++            progress.time_ms = state.time_ms;
++            progress.progressed_at = now;
++            progress.advanced = true;
++        }
++    }
++
++    pub(super) fn poll(&mut self, dir: &Path, now: Instant) {
++        if self.last.is_none() || self.next_poll.is_some_and(|t| t > now) {
++            return;
++        }
++        self.next_poll = Some(now + Duration::from_millis(150));
++        let path = dir.join("g6mp-seat.txt");
++        let data = match std::fs::symlink_metadata(&path) {
++            Ok(m) if m.is_file() && m.len() <= 48 => {
++                let Ok(s) = std::fs::read_to_string(path) else {
++                    return;
++                };
++                s
++            }
++            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
++            _ => return,
++        };
++        self.input(&data, now);
++    }
++
++    pub(super) fn input(&mut self, text: &str, now: Instant) {
++        if self.last.is_none() {
++            return;
++        }
++        if text.is_empty() {
++            self.seen.get_or_insert(0);
++            return;
++        }
++        let Some((number, verb)) = text.trim().split_once(' ') else {
++            return;
++        };
++        let Ok(number) = number.parse::<u64>() else {
++            return;
++        };
++        let cmd = match verb {
++            "driver" => DRIVER,
++            "passenger" => PASSENGER,
++            "switch" => SWITCH,
++            "exit" => EXIT,
++            _ => return,
++        };
++        let Some(previous) = self.seen else {
++            self.seen = Some(number);
++            return;
++        };
++        if number > previous {
++            self.seen = Some(number);
++            self.command = Some((cmd, now + Duration::from_secs(1)));
++        }
++    }
++
++    pub(super) fn flags(&mut self, now: Instant) -> u32 {
++        // Retry only against this assignment. A late repeat cannot switch
++        // the seats back after the relay advances the epoch.
++        let cmd = self.command.filter(|&(_, until)| now < until);
++        stamp(self.epoch) | cmd.map_or(0, |(c, _)| c)
++    }
++
++    #[cfg(test)]
++    pub(super) fn assignment(&self) -> Option<(u32, u16)> {
++        self.last.map(|_| (self.role, self.epoch))
++    }
++}
++
++#[test]
++fn commands_do_not_replay_on_rejoin_or_reordered_ack() {
++    let mut s = Seats::default();
++    let t = Instant::now();
++    let pose = |seq, flags| PlayerState {
++        seq,
++        flags,
++        pos: [2., 2., 2.],
++        ..Default::default()
++    };
++    s.observe(pose(1, stamp(7) | DRIVER));
++    s.input("2 switch", t);
++    assert_eq!(s.flags(t), stamp(7));
++    s.input("3 switch", t);
++    assert_eq!(s.flags(t), stamp(7) | SWITCH);
++    assert_eq!(s.flags(t + Duration::from_secs(2)), stamp(7));
++    s.observe(pose(3, stamp(8) | PASSENGER));
++    s.observe(pose(2, stamp(7) | DRIVER));
++    s.input("3 switch", t);
++    assert_eq!(s.flags(t), stamp(8));
++    assert_eq!(s.assignment(), Some((PASSENGER, 8)));
++    s.reset();
++    s.observe(pose(1, stamp(10)));
++    s.input("3 switch", t);
++    assert_eq!(s.flags(t), stamp(10));
++}
++
++#[cfg(test)]
++mod confirmation_tests {
++    use super::*;
++    use crate::mailbox::Peers;
++
++    fn pose(seq: u32, flags: u32) -> PlayerState {
++        PlayerState {
++            seq,
++            time_ms: 100,
++            flags: stamp(7) | flags,
++            pos: [50., 51., 2.],
++            vel: [2., 0., 0.],
++            heading: 1.,
++        }
++    }
++    fn local(seats: &Seats, enabled: bool, state: PlayerState, now: Instant) -> PlayerState {
++        seats.publisher_state(enabled, 2, network_state(state), now)
++    }
++    fn marked(state: PlayerState) -> bool {
++        state.flags & CONFIRMED_PASSENGER != 0
++    }
++
++    #[test]
++    fn expired_early_copy_cannot_be_retimed_by_a_duplicate() {
++        let t = Instant::now();
++        let mut seats = Seats::default();
++        assert!(seats.observe_at(pose(10, DRIVER), t));
++        assert!(seats.incoming(2, pose(11, PASSENGER), t).is_none());
++        let late = t + Duration::from_millis(300);
++        assert!(seats.observe_at(pose(11, DRIVER), late));
++        assert!(seats.take_pair(late).is_none());
++        assert!(
++            seats
++                .incoming(2, pose(11, PASSENGER), late + Duration::from_millis(10))
++                .is_none()
++        );
++    }
++
++    #[test]
++    fn delayed_leg_retains_first_arrival_within_epoch_only() {
++        let t = Instant::now();
++        let mut seats = Seats::default();
++        let at = |n| t + Duration::from_millis(n);
++        for seq in 10..=14 {
++            assert!(seats.observe_at(pose(seq, DRIVER), at(u64::from(seq - 10) * 20)));
++        }
++        let paired = seats.incoming(2, pose(10, PASSENGER), at(101)).unwrap();
++        assert_eq!(paired.received, t);
++        assert!(seats.incoming(2, pose(11, PASSENGER), at(270)).is_none());
++        assert!(seats.incoming(2, pose(15, PASSENGER), at(280)).is_none());
++        assert!(seats.incoming(2, pose(15, PASSENGER), at(300)).is_none());
++        assert!(seats.observe_at(pose(15, DRIVER), at(310)));
++        assert_eq!(seats.take_pair(at(310)).unwrap().received, at(280));
++        assert!(seats.incoming(2, pose(16, PASSENGER), at(320)).is_none());
++        let mut handoff = pose(17, PASSENGER);
++        handoff.flags = stamp(8) | PASSENGER;
++        assert!(seats.observe_at(handoff, at(330)));
++        assert!(seats.incoming(2, pose(13, PASSENGER), at(340)).is_none());
++        assert!(seats.take_pair(at(340)).is_none());
++    }
++
++    #[test]
++    fn early_leg_does_not_cross_departure_restart_or_sequence_wrap() {
++        let t = Instant::now();
++        let mut seats = Seats::default();
++        assert!(seats.observe_at(pose(u32::MAX - 1, DRIVER), t));
++        assert!(seats.incoming(2, pose(u32::MAX, PASSENGER), t).is_none());
++        assert!(seats.incoming(2, pose(0, PASSENGER), t).is_none());
++        assert!(seats.observe_at(pose(u32::MAX, DRIVER), t));
++        assert_eq!(seats.take_pair(t).unwrap().state.seq, u32::MAX);
++        assert!(seats.observe_at(pose(0, DRIVER), t));
++        assert_eq!(seats.take_pair(t).unwrap().state.seq, 0);
++        assert!(seats.incoming(2, pose(1, PASSENGER), t).is_none());
++        seats.forget(2);
++        assert!(seats.observe_at(pose(1, DRIVER), t));
++        assert!(seats.take_pair(t).is_none());
++        assert!(seats.incoming(3, pose(2, PASSENGER), t).is_none());
++        seats.reset();
++        assert!(seats.observe_at(pose(2, DRIVER), t));
++        assert!(seats.take_pair(t).is_none());
++    }
++
++    #[test]
++    fn matching_pairs_publish_but_peers_reject_duplicates_and_departures() {
++        let t = Instant::now();
++        let mut seats = Seats::default();
++        let mut peers = Peers::default();
++        seats.observe_at(pose(10, DRIVER), t);
++        let passenger = local(&seats, true, pose(10, PASSENGER), t);
++        assert!(marked(passenger));
++        assert!(peers.state(2, passenger, 0));
++        assert!(!peers.state(2, passenger, 1));
++        seats.observe_at(pose(11, DRIVER), t);
++        let passenger = local(&seats, true, pose(11, PASSENGER), t);
++        assert!(marked(passenger));
++        assert!(peers.state(2, passenger, 2));
++        assert!(peers.left(2, 3));
++        seats.observe_at(pose(12, DRIVER), t);
++        assert!(!peers.state(2, local(&seats, true, pose(12, PASSENGER), t), 4));
++    }
++
++    #[test]
++    fn mismatched_pose_revision_epoch_and_role_fail_closed() {
++        let t = Instant::now();
++        let passenger = pose(10, PASSENGER | CONFIRMED_PASSENGER);
++        let mut cases = Vec::new();
++        let mut wrong = passenger;
++        wrong.pos[0] += 1.;
++        cases.push(wrong);
++        let mut wrong = passenger;
++        wrong.vel[0] += 1.;
++        cases.push(wrong);
++        let mut wrong = passenger;
++        wrong.heading += 1.;
++        cases.push(wrong);
++        let mut wrong = passenger;
++        wrong.time_ms += 1;
++        cases.push(wrong);
++        let mut wrong = passenger;
++        wrong.seq += 1;
++        cases.push(wrong);
++        let mut wrong = passenger;
++        wrong.flags = stamp(8) | PASSENGER;
++        cases.push(wrong);
++        let mut wrong = passenger;
++        wrong.flags = stamp(7) | DRIVER;
++        cases.push(wrong);
++        for wrong in cases {
++            let mut seats = Seats::default();
++            seats.observe_at(pose(10, DRIVER), t);
++            assert!(!marked(local(&seats, true, wrong, t)));
++        }
++        let mut seats = Seats::default();
++        seats.observe_at(pose(10, PASSENGER), t);
++        assert!(!marked(local(&seats, true, passenger, t)));
++    }
++
++    #[test]
++    fn stale_reset_and_disabled_states_cannot_confirm() {
++        let t = Instant::now();
++        let passenger = pose(10, PASSENGER | CONFIRMED_PASSENGER);
++        let mut seats = Seats::default();
++        seats.observe_at(pose(10, DRIVER), t);
++        assert!(!marked(local(&seats, false, passenger, t)));
++        assert!(!marked(local(
++            &seats,
++            true,
++            passenger,
++            t + Duration::from_millis(250)
++        )));
++        seats.reset();
++        assert!(!marked(local(&seats, true, passenger, t)));
++    }
++
++    #[test]
++    fn passenger_before_self_and_old_self_echoes_cannot_replace_published_state() {
++        let t = Instant::now();
++        let mut seats = Seats::default();
++        let mut peers = Peers::default();
++        let early = local(&seats, true, pose(10, PASSENGER), t);
++        assert!(!marked(early));
++        assert!(peers.state(2, early, 0));
++        seats.observe_at(pose(10, DRIVER), t);
++        // A replay after the self echo cannot upgrade an already stored revision.
++        assert!(!peers.state(2, local(&seats, true, pose(10, PASSENGER), t), 1));
++        let bytes = peers.encode();
++        let flags = u32::from_le_bytes(bytes[44..48].try_into().unwrap());
++        assert_eq!(flags & CONFIRMED_PASSENGER, 0);
++        seats.observe_at(pose(11, PASSENGER), t);
++        seats.observe_at(pose(10, DRIVER), t);
++        let newer = local(&seats, true, pose(11, PASSENGER), t);
++        assert!(!marked(newer));
++        assert!(peers.state(2, newer, 2));
++        assert!(!peers.state(2, early, 3));
++        seats.observe_at(pose(12, DRIVER), t);
++        let recovered = local(&seats, true, pose(12, PASSENGER), t);
++        assert!(marked(recovered));
++        assert!(peers.state(2, recovered, 4));
++    }
++
++    #[test]
++    fn either_role_and_receive_order_confirms_only_the_accepted_exact_pair() {
++        let t = Instant::now();
++        for (own, remote, marker) in [
++            (DRIVER, PASSENGER, CONFIRMED_PASSENGER),
++            (PASSENGER, DRIVER, CONFIRMED_DRIVER),
++        ] {
++            for self_first in [false, true] {
++                let mut seats = Seats::default();
++                let mut peers = Peers::default();
++                if remote == DRIVER {
++                    let mut baseline = pose(9, own);
++                    baseline.time_ms = 99;
++                    seats.observe_at(baseline, t);
++                    baseline.flags = stamp(7) | remote;
++                    assert!(peers.state(2, baseline, 99));
++                    seats.remember(2, baseline, t);
++                }
++                if self_first {
++                    seats.observe_at(pose(10, own), t);
++                }
++                let received =
++                    network_state(pose(10, remote | CONFIRMED_DRIVER | CONFIRMED_PASSENGER));
++                let state = seats.publisher_state(true, 2, received, t);
++                assert!(peers.state(2, state, 100));
++                seats.remember(2, received, t);
++                if !self_first {
++                    assert_eq!(state.flags & (CONFIRMED_DRIVER | CONFIRMED_PASSENGER), 0);
++                    assert!(seats.observe_at(pose(10, own), t));
++                    for (id, state) in seats.confirmations(t).into_iter().flatten() {
++                        assert!(peers.confirm(id, state, 101));
++                    }
++                }
++                let bytes = peers.encode();
++                let flags = u32::from_le_bytes(bytes[44..48].try_into().unwrap());
++                assert_eq!(flags & (CONFIRMED_DRIVER | CONFIRMED_PASSENGER), marker);
++                assert!(
++                    seats
++                        .confirmations(t + Duration::from_millis(250))
++                        .iter()
++                        .all(Option::is_none)
++                );
++                seats.reset();
++                assert!(seats.confirmations(t).iter().all(Option::is_none));
++            }
++        }
++    }
++
++    #[test]
++    fn seat_change_reordering_and_tombstones_do_not_upgrade_another_revision() {
++        let t = Instant::now();
++        let mut seats = Seats::default();
++        let mut peers = Peers::default();
++        seats.observe_at(pose(10, DRIVER), t);
++        assert!(peers.state(2, pose(10, PASSENGER), 100));
++        seats.remember(2, pose(10, PASSENGER), t);
++        let mut own = pose(11, PASSENGER);
++        own.flags = stamp(8) | PASSENGER;
++        seats.observe_at(own, t);
++        assert!(seats.confirmations(t).iter().all(Option::is_none));
++        let mut driver = own;
++        driver.flags = stamp(8) | DRIVER;
++        assert!(peers.state(2, driver, 101));
++        seats.remember(2, driver, t);
++        assert!(seats.confirmations(t).iter().all(Option::is_none));
++        own.seq = 12;
++        own.time_ms += 1;
++        seats.observe_at(own, t);
++        driver.seq = own.seq;
++        driver.time_ms = own.time_ms;
++        assert!(peers.state(2, driver, 102));
++        seats.remember(2, driver, t);
++        let confirmed = seats.confirmations(t)[0].unwrap().1;
++        assert_eq!(confirmed.flags & CONFIRMED_DRIVER, CONFIRMED_DRIVER);
++        assert!(peers.confirm(2, confirmed, 102));
++        assert!(!seats.observe_at(pose(10, DRIVER), t));
++        assert!(peers.left(2, 103));
++        assert!(!peers.confirm(2, confirmed, 104));
++        seats.forget(2);
++        assert!(seats.confirmations(t).iter().all(Option::is_none));
++        peers.reset(105);
++        assert!(!peers.confirm(2, confirmed, 106));
++    }
++
++    #[test]
++    fn confirmation_upgrade_changes_only_marker_and_never_renews_freshness() {
++        let mut peers = Peers::default();
++        let original = pose(10, DRIVER);
++        assert!(peers.state(2, original, 100));
++        let before = peers.encode();
++        let mut confirmed = original;
++        confirmed.flags |= CONFIRMED_DRIVER;
++        let mut wrong = confirmed;
++        wrong.pos[0] += 1.;
++        assert!(!peers.confirm(2, wrong, 101));
++        assert!(!peers.confirm(2, confirmed, 350));
++        assert!(peers.confirm(2, confirmed, 349));
++        let mut expected = before;
++        expected[44..48].copy_from_slice(&confirmed.flags.to_le_bytes());
++        assert_eq!(peers.encode(), expected);
++        assert!(peers.expire(3100));
++        assert!(!peers.confirm(2, confirmed, 3100));
++        assert_eq!(network_state(confirmed).flags, original.flags);
++    }
++
++    fn accepted_driver_pair(
++        seats: &mut Seats,
++        peers: &mut Peers,
++        seq: u32,
++        sender_ms: u32,
++        elapsed: u64,
++        t: Instant,
++    ) -> u32 {
++        let now = t + Duration::from_millis(elapsed);
++        let mut own = pose(seq, PASSENGER);
++        own.time_ms = sender_ms;
++        assert!(seats.observe_at(own, now));
++        let mut driver = own;
++        driver.flags = stamp(7) | DRIVER;
++        let candidate = seats.publisher_state(true, 2, driver, now);
++        assert!(peers.state(2, candidate, elapsed));
++        seats.remember(2, driver, now);
++        for (id, state) in seats.confirmations(now).into_iter().flatten() {
++            peers.confirm(id, state, elapsed);
++        }
++        u32::from_le_bytes(peers.encode()[44..48].try_into().unwrap())
++    }
++
++    #[test]
++    fn fresh_relay_revisions_cannot_renew_a_cached_driver_clock() {
++        let t = Instant::now();
++        let mut seats = Seats::default();
++        let mut peers = Peers::default();
++        assert_eq!(
++            accepted_driver_pair(&mut seats, &mut peers, 1, 100, 0, t) & CONFIRMED_DRIVER,
++            0
++        );
++        assert_ne!(
++            accepted_driver_pair(&mut seats, &mut peers, 2, 150, 50, t) & CONFIRMED_DRIVER,
++            0
++        );
++        for (seq, elapsed) in [(3, 100), (4, 150), (5, 200), (6, 299)] {
++            assert_ne!(
++                accepted_driver_pair(&mut seats, &mut peers, seq, 150, elapsed, t)
++                    & CONFIRMED_DRIVER,
++                0
++            );
++        }
++        assert_eq!(
++            accepted_driver_pair(&mut seats, &mut peers, 7, 150, 300, t) & CONFIRMED_DRIVER,
++            0
++        );
++        assert_eq!(
++            accepted_driver_pair(&mut seats, &mut peers, 8, 149, 350, t) & CONFIRMED_DRIVER,
++            0
++        );
++        assert_ne!(
++            accepted_driver_pair(&mut seats, &mut peers, 9, 200, 400, t) & CONFIRMED_DRIVER,
++            0
++        );
++        seats.forget(2);
++        assert_eq!(
++            accepted_driver_pair(&mut seats, &mut peers, 10, 250, 450, t) & CONFIRMED_DRIVER,
++            0
++        );
++        seats.reset();
++        peers.reset(451);
++        assert_eq!(
++            accepted_driver_pair(&mut seats, &mut peers, 11, 300, 500, t) & CONFIRMED_DRIVER,
++            0
++        );
++    }
++
++    #[test]
++    fn accepted_driver_clock_progression_wraps_and_rejects_older_time() {
++        let t = Instant::now();
++        let mut seats = Seats::default();
++        let mut peers = Peers::default();
++        assert_eq!(
++            accepted_driver_pair(&mut seats, &mut peers, 1, u32::MAX - 1, 0, t) & CONFIRMED_DRIVER,
++            0
++        );
++        assert_ne!(
++            accepted_driver_pair(&mut seats, &mut peers, 2, 0, 50, t) & CONFIRMED_DRIVER,
++            0
++        );
++        assert_eq!(
++            accepted_driver_pair(&mut seats, &mut peers, 3, u32::MAX, 100, t) & CONFIRMED_DRIVER,
++            0
++        );
++        assert_eq!(
++            accepted_driver_pair(&mut seats, &mut peers, 4, 0, 300, t) & CONFIRMED_DRIVER,
++            0
++        );
++        assert_ne!(
++            accepted_driver_pair(&mut seats, &mut peers, 5, 1, 350, t) & CONFIRMED_DRIVER,
++            0
++        );
++    }
++
++    #[test]
++    fn a_new_driver_with_lower_uptime_rebases_without_motion_authority() {
++        let t = Instant::now();
++        let mut seats = Seats::default();
++        let mut peers = Peers::default();
++        assert_eq!(
++            accepted_driver_pair(&mut seats, &mut peers, 1, 100_000, 0, t) & CONFIRMED_DRIVER,
++            0
++        );
++        assert_eq!(
++            accepted_driver_pair(&mut seats, &mut peers, 2, 20, 50, t) & CONFIRMED_DRIVER,
++            0
++        );
++        assert_eq!(
++            accepted_driver_pair(&mut seats, &mut peers, 3, 20, 100, t) & CONFIRMED_DRIVER,
++            0
++        );
++        assert_ne!(
++            accepted_driver_pair(&mut seats, &mut peers, 4, 70, 150, t) & CONFIRMED_DRIVER,
++            0
++        );
++        assert_eq!(
++            accepted_driver_pair(&mut seats, &mut peers, 5, 19, 200, t) & CONFIRMED_DRIVER,
++            0
++        );
++        assert_eq!(
++            accepted_driver_pair(&mut seats, &mut peers, 6, 70, 400, t) & CONFIRMED_DRIVER,
++            0
++        );
++    }
++}
+diff --git a/crates/g6mp-proto/src/lib.rs b/crates/g6mp-proto/src/lib.rs
+index 3f9337d..48201c8 100644
+--- a/crates/g6mp-proto/src/lib.rs
++++ b/crates/g6mp-proto/src/lib.rs
+@@ -10,12 +10,11 @@
+ //! | 0 | 4 | magic `G6MP` |
+ //! | 4 | 1 | protocol version ([`VERSION`]) |
+ //! | 5 | 1 | message kind ([`Kind`]) |
+-//! | 6 | 2 | reserved, 0 |
++//! | 6 | 2 | optional handshake probe, 0 for legacy and gameplay traffic |
+ //! | 8 | 4 | sender's player id (0 before `Welcome`) |
+ //!
+-//! The relay keeps no game state beyond each player's last [`PlayerState`];
+-//! it never interprets positions, so cheating protection is out of scope
+-//! (this is for a private group).
++//! Private groups only. The relay checks sample bounds and optionally
++//! maintains a car pose and two seat assignments. It is not anti-cheat.
+
+ pub const MAGIC: [u8; 4] = *b"G6MP";
+ pub const VERSION: u8 = 1;
+@@ -24,6 +23,48 @@ pub const HEADER_LEN: usize = 12;
+ pub const MAX_DATAGRAM: usize = 512;
+ pub const NAME_LEN: usize = 32;
+
++pub mod session;
++
++/// Append a nonzero v1 stamp. Legacy decoders ignore the suffix. The relay
++/// only compares client start times within one address. No clock sync is needed.
++pub fn with_start(mut bytes: Vec<u8>, start: u64) -> Vec<u8> {
++    if start != 0 {
++        bytes.extend_from_slice(b"VWS1");
++        bytes.extend_from_slice(&start.to_le_bytes());
++    }
++    bytes
++}
++
++pub fn session_start(bytes: &[u8]) -> Option<u64> {
++    let kind = Kind::from_u8(*bytes.get(5)?)?;
++    let body = match kind {
++        Kind::Hello => 8 + NAME_LEN,
++        Kind::Welcome => 4,
++        _ => return None,
++    };
++    let extra = bytes.get(HEADER_LEN + body..)?;
++    if kind == Kind::Welcome && bytes[6..8] != [0, 0] {
++        session::suffix(extra.get(12..)?)?;
++        return session::suffix(extra.get(..12)?);
++    }
++    if extra.is_empty() { return Some(0); }
++    session::suffix(extra)
++}
++
++/// Optional private shared-car mode only. The low byte remains available
++/// for locomotion. Client requests are edge-triggered and echo the last
++/// server epoch. Server samples contain the assigned role, never the request.
++pub mod ride {
++    pub const DRIVER: u32 = 1 << 24;
++    pub const PASSENGER: u32 = 2 << 24;
++    pub const SWITCH: u32 = 3 << 24;
++    pub const EXIT: u32 = 4 << 24;
++    pub const COMMAND: u32 = 7 << 24;
++    pub const RESERVED: u32 = 0xffff_ff00;
++    pub const fn stamp(epoch: u16) -> u32 { (epoch as u32) << 8 }
++    pub const fn epoch(flags: u32) -> u16 { (flags >> 8) as u16 }
++}
++
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ #[repr(u8)]
+ pub enum Kind {
+@@ -66,7 +107,7 @@ pub struct PlayerState {
+     pub vel: [f32; 3],
+     /// Radians, around Z.
+     pub heading: f32,
+-    /// Game-specific bits (walking, running, in vehicle...); opaque to the relay.
++    /// Game-specific bits, including optional [`ride`] requests or assignments.
+     pub flags: u32,
+ }
+
+@@ -306,6 +347,19 @@ mod tests {
+         assert_eq!(Packet::decode(&p.encode()).unwrap(), p);
+     }
+
++    #[test]
++    fn optional_start_is_backward_compatible_and_strict() {
++        for message in [Message::Hello { secret: 42, name: "a".into() }, Message::Welcome { id: 7 }] {
++            let packet = Packet::new(0, message);
++            assert_eq!(session_start(&packet.encode()), Some(0));
++            let mut bytes = with_start(packet.encode(), 123);
++            assert_eq!(session_start(&bytes), Some(123));
++            assert_eq!(Packet::decode(&bytes).unwrap(), packet);
++            bytes.pop();
++            assert_eq!(session_start(&bytes), None);
++        }
++    }
++
+     #[test]
+     fn every_message_round_trips() {
+         round(Message::Hello { secret: 0xdead_beef_1234, name: "Lucia".into() });
+diff --git a/crates/g6mp-proto/src/session.rs b/crates/g6mp-proto/src/session.rs
+new file mode 100644
+index 0000000..1acebc4
+--- /dev/null
++++ b/crates/g6mp-proto/src/session.rs
+@@ -0,0 +1,228 @@
++//! Optional v1 restart protection. A nonzero Hello probe in the two
++//! reserved bytes advertises support. Old servers ignore it and old clients
++//! send zero. The tag separates admissions, it is not authentication.
++use super::{
++    HEADER_LEN, Kind, Message, NAME_LEN, Packet, RefuseReason, STATE_LEN, session_start, with_start,
++};
++
++fn probe_number(bytes: &[u8]) -> Option<u16> {
++    Some(u16::from_le_bytes(bytes.get(6..8)?.try_into().ok()?))
++}
++
++pub(super) fn suffix(bytes: &[u8]) -> Option<u64> {
++    let tag = u64::from_le_bytes(bytes.strip_prefix(b"VWS1")?.try_into().ok()?);
++    (tag != 0).then_some(tag)
++}
++
++#[derive(Debug, Copy, Clone, PartialEq, Eq)]
++pub struct Probe {
++    pub started: u64,
++    pub number: u16,
++}
++
++impl Probe {
++    /// Call after decoding a Hello. A numbered probe needs a client start.
++    pub fn parse(bytes: &[u8]) -> Option<Self> {
++        if *bytes.get(5)? != Kind::Hello as u8 {
++            return None;
++        }
++        let started = session_start(bytes)?;
++        let number = probe_number(bytes)?;
++        (started != 0 || number == 0).then_some(Self { started, number })
++    }
++
++    fn encode(self, packet: &Packet) -> Vec<u8> {
++        let mut bytes = packet.encode();
++        bytes[6..8].copy_from_slice(&self.number.to_le_bytes());
++        with_start(bytes, self.started)
++    }
++
++    pub fn hello(self, request: &Packet) -> Vec<u8> {
++        self.encode(request)
++    }
++
++    pub fn welcome(self, id: u32, tag: u64) -> Vec<u8> {
++        let bytes = self.encode(&Packet::new(0, Message::Welcome { id }));
++        if self.number == 0 {
++            bytes
++        } else {
++            with_start(bytes, tag)
++        }
++    }
++
++    pub fn refused(self, reason: RefuseReason) -> Vec<u8> {
++        let packet = Packet::new(0, Message::Refused { reason });
++        if self.number == 0 {
++            packet.encode()
++        } else {
++            self.encode(&packet)
++        }
++    }
++
++    /// Validate a decoded reply to the outstanding request only. Once this
++    /// socket has a tag, untagged responses cannot downgrade its session.
++    /// Returns the new admission tag, or zero for a refusal or legacy join.
++    pub fn reply(self, bytes: &[u8], pinned: bool) -> Option<u64> {
++        let number = probe_number(bytes)?;
++        let kind = Kind::from_u8(*bytes.get(5)?)?;
++        if number == 0 {
++            if pinned {
++                return None;
++            }
++            return match kind {
++                Kind::Welcome => {
++                    let stamp = session_start(bytes)?;
++                    (stamp == 0 || stamp == self.started).then_some(0)
++                }
++                Kind::Refused if bytes.len() == HEADER_LEN + 1 => Some(0),
++                _ => None,
++            };
++        }
++        if self.number != number {
++            return None;
++        }
++        let body = match kind {
++            Kind::Welcome => 4,
++            Kind::Refused => 1,
++            _ => return None,
++        };
++        let offset = HEADER_LEN + body;
++        if suffix(bytes.get(offset..offset + 12)?)? != self.started {
++            return None;
++        }
++        let rest = bytes.get(offset + 12..)?;
++        if kind == Kind::Welcome {
++            suffix(rest)
++        } else {
++            rest.is_empty().then_some(0)
++        }
++    }
++}
++
++/// State, Joined and Bye keep their normal body. A tagged connection
++/// stamps each outbound packet for the receiving membership.
++pub fn tagged(packet: &Packet, tag: u64) -> Vec<u8> {
++    with_start(packet.encode(), tag)
++}
++
++/// Called on decoded traffic before touching peer or seat state.
++pub fn traffic_tag(bytes: &[u8]) -> Option<u64> {
++    let body = match Kind::from_u8(*bytes.get(5)?)? {
++        Kind::State => STATE_LEN,
++        Kind::Joined => 4 + NAME_LEN,
++        Kind::Bye => 0,
++        _ => return None,
++    };
++    if probe_number(bytes)? != 0 {
++        return None;
++    }
++    let rest = bytes.get(HEADER_LEN + body..)?;
++    if rest.is_empty() {
++        Some(0)
++    } else {
++        suffix(rest)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const PROBE: Probe = Probe {
++        started: 51,
++        number: 9,
++    };
++
++    #[test]
++    fn accepts_original_and_start_only_v1_until_tagged() {
++        let welcome = Packet::new(0, Message::Welcome { id: 7 });
++        let refused = Packet::new(
++            0,
++            Message::Refused {
++                reason: RefuseReason::Full,
++            },
++        );
++        for started in [0, PROBE.started] {
++            let old = Probe { number: 0, started };
++            let bytes = old.welcome(7, 0);
++            assert_eq!(bytes, with_start(welcome.encode(), started));
++            assert_eq!(old.refused(RefuseReason::Full), refused.encode());
++            for response in [bytes, refused.encode()] {
++                assert_eq!(PROBE.reply(&response, false), Some(0));
++                assert_eq!(PROBE.reply(&response, true), None);
++            }
++        }
++        assert_eq!(PROBE.reply(&with_start(welcome.encode(), 50), false), None);
++    }
++
++    #[test]
++    fn numbered_handshake_requires_matching_probe_start_and_exact_length() {
++        let request = Packet::new(
++            0,
++            Message::Hello {
++                secret: 42,
++                name: "peer".into(),
++            },
++        );
++        let hello = PROBE.hello(&request);
++        assert_eq!(Packet::decode(&hello).unwrap(), request);
++        assert_eq!(Probe::parse(&hello), Some(PROBE));
++        assert_eq!(Probe::parse(&hello[..request.encode().len()]), None);
++        let welcome = PROBE.welcome(7, 95);
++        assert_eq!(session_start(&welcome), Some(PROBE.started));
++        assert_eq!(PROBE.reply(&PROBE.welcome(7, 0), false), None);
++        for (mut response, tag) in [(welcome, 95), (PROBE.refused(RefuseReason::BadSecret), 0)] {
++            for pinned in [false, true] {
++                assert_eq!(PROBE.reply(&response, pinned), Some(tag));
++                for other in [
++                    Probe {
++                        number: 10,
++                        ..PROBE
++                    },
++                    Probe {
++                        started: 52,
++                        ..PROBE
++                    },
++                ] {
++                    assert_eq!(other.reply(&response, pinned), None);
++                }
++                for end in 0..response.len() {
++                    assert_eq!(PROBE.reply(&response[..end], pinned), None);
++                }
++            }
++            response.push(0);
++            assert_eq!(PROBE.reply(&response, false), None);
++        }
++    }
++
++    #[test]
++    fn gameplay_stamps_reject_partial_zero_and_excess_bytes() {
++        for message in [
++            Message::Joined {
++                id: 1,
++                name: "peer".into(),
++            },
++            Message::State(Default::default()),
++            Message::Bye,
++        ] {
++            let packet = Packet::new(1, message);
++            let raw = packet.encode();
++            assert_eq!(tagged(&packet, 0), raw);
++            assert_eq!(traffic_tag(&raw), Some(0));
++            let mut bytes = tagged(&packet, 42);
++            assert_eq!(Packet::decode(&bytes).unwrap(), packet);
++            assert_eq!(traffic_tag(&bytes), Some(42));
++            for end in raw.len() + 1..bytes.len() {
++                assert_eq!(traffic_tag(&bytes[..end]), None);
++            }
++            bytes[6] = 1;
++            assert_eq!(traffic_tag(&bytes), None);
++            bytes[6] = 0;
++            bytes.push(0);
++            assert_eq!(traffic_tag(&bytes), None);
++            bytes.pop();
++            bytes[raw.len() + 4..].fill(0);
++            assert_eq!(traffic_tag(&bytes), None);
++        }
++    }
++}
+diff --git a/crates/g6mp-relay/Cargo.toml b/crates/g6mp-relay/Cargo.toml
+new file mode 100644
+index 0000000..2a631b7
+--- /dev/null
++++ b/crates/g6mp-relay/Cargo.toml
+@@ -0,0 +1,14 @@
++[package]
++name = "g6mp-relay"
++description = "Private UDP multiplayer relay with optional shared car seat arbitration."
++version.workspace = true
++edition.workspace = true
++rust-version.workspace = true
++license.workspace = true
++publish.workspace = true
++
++[dependencies]
++g6mp-proto = { path = "../g6mp-proto" }
++
++[lints]
++workspace = true
+diff --git a/crates/g6mp-relay/src/car.rs b/crates/g6mp-relay/src/car.rs
+new file mode 100644
+index 0000000..c080cf7
+--- /dev/null
++++ b/crates/g6mp-relay/src/car.rs
+@@ -0,0 +1,274 @@
++//! Optional one-car room. Only the relay assigns seats. The first driver
++//! establishes the parked position. No vehicle assets or game handles travel.
++use g6mp_proto::{PlayerState, ride::*};
++use std::time::{Duration, Instant};
++
++#[derive(Clone, Copy, Debug)]
++struct Occupant {
++    id: u32,
++    last_sample: Instant,
++}
++
++#[derive(Default, Debug)]
++pub(crate) struct Car {
++    seats: [Option<Occupant>; 2],
++    parked: Option<PlayerState>,
++    epoch: u16,
++    revision: u32,
++    last_move: Option<Instant>,
++}
++
++impl Car {
++    fn seat(&self, id: u32) -> Option<usize> {
++        self.seats
++            .iter()
++            .position(|s| s.is_some_and(|p| p.id == id))
++    }
++
++    fn changed(&mut self) {
++        self.epoch = self.epoch.wrapping_add(1);
++        if let Some(pose) = &mut self.parked {
++            pose.vel = [0.0; 3];
++        }
++    }
++
++    pub(crate) fn leave(&mut self, id: u32) -> bool {
++        let Some(i) = self.seat(id) else { return false };
++        self.seats[i] = None;
++        self.changed();
++        true
++    }
++
++    // A live socket can outlast a stalled game. Only accepted State samples
++    // renew a seat. Expire both seats atomically, even if the room stays live.
++    pub(crate) fn expire(&mut self, now: Instant) -> Vec<(u32, PlayerState)> {
++        let mut released = [None; 2];
++        for (seat, old) in self.seats.iter_mut().zip(&mut released) {
++            if seat.is_some_and(|p| now.duration_since(p.last_sample) >= super::TIMEOUT) {
++                *old = seat.take();
++            }
++        }
++        if released.iter().all(Option::is_none) {
++            return Vec::new();
++        }
++        self.changed();
++        let mut out = self.occupants();
++        let mut pose = self.parked.expect("an occupied seat has a parked pose");
++        pose.flags = stamp(self.epoch);
++        pose.seq = self.revision;
++        out.extend(released.into_iter().flatten().map(|p| (p.id, pose)));
++        out
++    }
++
++    pub(crate) fn update(
++        &mut self,
++        id: u32,
++        mut input: PlayerState,
++        now: Instant,
++    ) -> Vec<(u32, PlayerState)> {
++        // A passenger heartbeat must not keep extrapolating a stalled driver.
++        if self
++            .last_move
++            .is_some_and(|t| now.duration_since(t) > Duration::from_millis(250))
++            && let Some(car) = &mut self.parked
++        {
++            car.vel = [0.0; 3];
++        }
++        let request = input.flags & COMMAND;
++        let current = epoch(input.flags) == self.epoch;
++        let previous = self.seat(id);
++        // A new driver may still be reporting its old on-foot position. Allow
++        // boarding slack plus bounded travel since the last accepted car pose,
++        // never an unbounded jump after a stall or a seat handoff.
++        let continuous = previous != Some(0)
++            || self.parked.is_none_or(|pose| {
++                let elapsed = self.last_move.map_or(Duration::ZERO, |last| {
++                    now.saturating_duration_since(last)
++                        .min(Duration::from_millis(250))
++                });
++                let distance = 4.0 + 100.0 * elapsed.as_secs_f32();
++                pose.pos
++                    .iter()
++                    .zip(input.pos)
++                    .map(|(a, b)| (a - b).powi(2))
++                    .sum::<f32>()
++                    <= distance * distance
++            });
++        let accepted = current && continuous;
++        if current
++            && !continuous
++            && request == 0
++            && let Some(pose) = &mut self.parked
++        {
++            // Echo a correction without moving the car or renewing the seat.
++            pose.vel = [0.0; 3];
++        }
++        let occupant = Occupant {
++            id,
++            last_sample: now,
++        };
++        if accepted && let Some(i) = previous {
++            self.seats[i] = Some(occupant);
++        }
++        input.flags &= !RESERVED;
++        match (previous, request) {
++            (None, DRIVER | PASSENGER) => {
++                let i = usize::from(request == PASSENGER);
++                let nearby = self.parked.map_or(i == 0, |p| {
++                    p.pos
++                        .iter()
++                        .zip(input.pos)
++                        .map(|(a, b)| (a - b).powi(2))
++                        .sum::<f32>()
++                        <= 4.0 * 4.0
++                });
++                if nearby && self.seats[i].is_none() && accepted {
++                    self.parked.get_or_insert(input);
++                    self.seats[i] = Some(occupant);
++                    self.changed();
++                    if i == 0 {
++                        self.last_move = Some(now);
++                    }
++                }
++            }
++            (Some(_), EXIT) if current => {
++                self.leave(id);
++                // The exit position comes from the car, never a rider's stale location.
++                let car = self.parked.unwrap();
++                input.pos = car.pos;
++                input.vel = [0.0; 3];
++                input.heading = car.heading;
++            }
++            (Some(i), SWITCH) if accepted && (i == 0 || self.seats[0].is_none()) => {
++                self.seats.swap(0, 1);
++                self.changed();
++                // Continuity starts at the handoff, but each occupant keeps
++                // its own last_sample lease until it supplies a valid sample.
++                self.last_move = Some(now);
++            }
++            (Some(0), 0) if accepted => {
++                self.parked = Some(input);
++                self.last_move = Some(now);
++            }
++            _ => {}
++        }
++        // A shared revision makes updates for *both* seats newer than earlier
++        // driver and passenger datagrams, even if their client counters differ.
++        let mut result = if previous.is_some() || self.seat(id).is_some() {
++            self.occupants()
++        } else {
++            self.revision = self.revision.wrapping_add(1);
++            Vec::with_capacity(1)
++        };
++        if self.seat(id).is_none() {
++            input.seq = self.revision;
++            input.flags |= stamp(self.epoch);
++            result.push((id, input));
++        }
++        result
++    }
++
++    pub(crate) fn occupants(&mut self) -> Vec<(u32, PlayerState)> {
++        self.revision = self.revision.wrapping_add(1);
++        let mut out = Vec::with_capacity(3);
++        if let Some(mut state) = self.parked {
++            state.seq = self.revision;
++            for (i, &seat) in self.seats.iter().enumerate() {
++                if let Some(p) = seat {
++                    state.flags = stamp(self.epoch) | if i == 0 { DRIVER } else { PASSENGER };
++                    out.push((p.id, state));
++                }
++            }
++        }
++        out
++    }
++}
++
++#[test]
++fn a_distant_pose_cannot_renew_a_driver_or_move_a_parked_car() {
++    let t = Instant::now();
++    let mut car = Car::default();
++    let state = |flags, x, z| PlayerState {
++        flags,
++        pos: [x, 50., z],
++        vel: [10., 0., 0.],
++        ..Default::default()
++    };
++    car.update(1, state(DRIVER, 50., 2.), t);
++    car.update(2, state(PASSENGER | stamp(1), 51., 2.), t);
++    let latest = t + Duration::from_millis(200);
++    // Ordinary movement after four missed ticks is still valid.
++    car.update(1, state(stamp(2), 70., 2.), latest);
++    let after = latest + Duration::from_secs(9);
++    for (x, z) in [(70., 800.), (600., 2.)] {
++        let out = car.update(1, state(stamp(2), x, z), after);
++        assert_eq!(out.len(), 2);
++        assert!(
++            out.iter()
++                .all(|(_, p)| p.pos == [70., 50., 2.] && p.vel == [0.; 3])
++        );
++    }
++    car.update(2, state(stamp(2), 71., 2.), after);
++    car.expire(latest + super::TIMEOUT);
++    assert_eq!(car.seat(1), None);
++    assert_eq!(car.seat(2), Some(1));
++}
++
++#[test]
++fn simultaneous_stalls_release_both_seats_in_one_revision() {
++    let t = Instant::now();
++    let mut car = Car::default();
++    let state = |flags| PlayerState {
++        flags,
++        pos: [30., 31., 2.],
++        ..Default::default()
++    };
++    car.update(1, state(DRIVER), t);
++    car.update(2, state(PASSENGER | stamp(1)), t);
++    let cutoff = t + super::TIMEOUT;
++    let updates = car.expire(cutoff);
++    assert_eq!(updates.len(), 2);
++    assert_eq!(updates[0].1.seq, updates[1].1.seq);
++    assert!(updates.iter().all(|(_, p)| p.flags == stamp(3)));
++    assert!(car.expire(cutoff).is_empty());
++    let fresh = car.update(3, state(DRIVER | stamp(3)), cutoff);
++    assert_eq!(fresh.len(), 1);
++    assert_eq!(fresh[0].1.flags, stamp(4) | DRIVER);
++}
++
++#[test]
++fn a_handoff_does_not_extend_the_new_drivers_last_sample() {
++    let t = Instant::now();
++    let mut car = Car::default();
++    let state = |flags| PlayerState {
++        flags,
++        pos: [30., 31., 2.],
++        ..Default::default()
++    };
++    car.update(1, state(DRIVER), t);
++    car.update(2, state(PASSENGER | stamp(1)), t);
++    car.update(1, state(SWITCH | stamp(2)), t + Duration::from_secs(8));
++    let updates = car.expire(t + super::TIMEOUT);
++    assert_eq!(updates.len(), 2);
++    assert_eq!(car.seat(1), Some(1));
++    assert_eq!(car.seat(2), None);
++}
++
++#[test]
++fn a_rider_does_not_keep_a_silent_driver_moving() {
++    let t = Instant::now();
++    let mut car = Car::default();
++    let state = |flags| PlayerState {
++        flags,
++        pos: [50., 50., 2.],
++        vel: [15., 0., 0.],
++        ..Default::default()
++    };
++    car.update(1, state(DRIVER), t);
++    car.update(2, state(PASSENGER | stamp(1)), t);
++    let moving = car.update(1, state(stamp(2)), t);
++    assert!(moving.iter().all(|(_, p)| p.vel[0] == 15.));
++    let still = car.update(2, state(stamp(2)), t + Duration::from_secs(1));
++    assert_eq!(still.len(), 2);
++    assert!(still.iter().all(|(_, p)| p.vel == [0.; 3]));
++}
+diff --git a/crates/g6mp-relay/src/lib.rs b/crates/g6mp-relay/src/lib.rs
+new file mode 100644
+index 0000000..ff5569b
+--- /dev/null
++++ b/crates/g6mp-relay/src/lib.rs
+@@ -0,0 +1,766 @@
++//! The relay's logic, free of sockets so it can be tested: feed it
++//! datagrams with their source address and the current time, send what it
++//! returns.
++//!
++//! A player is identified by its UDP source address. The id in a client's
++//! header must match its assigned session id for State and Bye. This rejects
++//! delayed packets after a socket address is reused. Hello remains sender 0.
++//! GPL-3.0-or-later, adapted from Vitoria-BBH's g6mp-relay.
++
++use std::collections::HashMap;
++use std::hash::BuildHasher;
++use std::net::SocketAddr;
++use std::time::{Duration, Instant};
++
++use g6mp_proto::session::{Probe, tagged, traffic_tag};
++use g6mp_proto::{Message, Packet, PlayerState, RefuseReason};
++
++mod car;
++
++pub const TIMEOUT: Duration = Duration::from_secs(10);
++/// States per second a client may send; extra ones are dropped.
++pub const MAX_RATE: u32 = 60;
++/// Nine participants leave at most eight remote players on each client.
++pub const MAX_PLAYERS: usize = 9;
++
++// Match the native client's acceptable_remote bounds without a game dependency.
++fn acceptable(state: &PlayerState) -> bool {
++    let [x, y, z] = state.pos;
++    state.pos.iter().chain(&state.vel).all(|v| v.is_finite())
++        && x.abs() < 20_000.0
++        && y.abs() < 20_000.0
++        && z.abs() < 3_000.0
++        && x.abs() + y.abs() > 1.0
++        && state.vel.iter().map(|v| v * v).sum::<f32>().sqrt() < 100.0
++        && state.heading.is_finite()
++        && state.heading.abs() <= 64.0
++}
++
++#[derive(Debug)]
++struct Player {
++    id: u32,
++    started: u64,
++    tag: u64,
++    name: String,
++    last_seen: Instant,
++    last_seq: Option<u32>,
++    window_start: Instant,
++    in_window: u32,
++}
++
++#[derive(Debug)]
++pub struct Relay {
++    secret: u64,
++    /// Accepted too during a secret change (G6MP_SECRET_OLD), until removed.
++    old_secret: Option<u64>,
++    max_players: usize,
++    next_id: u32,
++    players: HashMap<SocketAddr, Player>,
++    car: Option<car::Car>,
++}
++
++pub type Out = Vec<(SocketAddr, Vec<u8>)>;
++
++impl Relay {
++    pub fn new(secret: u64, max_players: usize) -> Self {
++        Relay {
++            secret,
++            old_secret: None,
++            max_players: max_players.clamp(1, MAX_PLAYERS),
++            next_id: 1,
++            players: HashMap::new(),
++            car: None,
++        }
++    }
++
++    /// Also accept `old` (transition window while clients move to the new secret).
++    pub fn with_old_secret(mut self, old: Option<u64>) -> Self {
++        self.old_secret = old.filter(|&o| o != self.secret);
++        self
++    }
++
++    pub fn player_count(&self) -> usize {
++        self.players.len()
++    }
++
++    /// Reduce the chance a quick restart looks like a keepalive for the
++    /// previous relay. IDs are still monotonic within one process.
++    pub fn with_process_ids(mut self) -> Self {
++        let seed = std::collections::hash_map::RandomState::new().hash_one(std::process::id());
++        self.next_id = 1 + (seed as u32 & 0x7fff_ffff);
++        self
++    }
++
++    pub fn with_shared_car(mut self) -> Self {
++        self.car = Some(car::Car::default());
++        self
++    }
++
++    fn broadcast(&self, states: Vec<(u32, PlayerState)>, out: &mut Out) {
++        for (id, state) in states {
++            let packet = Packet::new(id, Message::State(state));
++            out.extend(
++                self.players
++                    .iter()
++                    .map(|(&a, p)| (a, tagged(&packet, p.tag))),
++            );
++        }
++    }
++
++    fn departure(&mut self, addr: SocketAddr, id: u32, out: &mut Out) {
++        if self.players.is_empty() {
++            if let Some(car) = &mut self.car {
++                *car = car::Car::default();
++            }
++            return;
++        }
++        self.to_others(addr, &Packet::new(id, Message::Bye), out);
++        if let Some(car) = &mut self.car
++            && car.leave(id)
++        {
++            let seats = car.occupants();
++            self.broadcast(seats, out);
++        }
++    }
++
++    fn to_others(&self, from: SocketAddr, packet: &Packet, out: &mut Out) {
++        for (&to, player) in &self.players {
++            if to != from {
++                out.push((to, tagged(packet, player.tag)));
++            }
++        }
++    }
++
++    pub fn receive(&mut self, from: SocketAddr, datagram: &[u8], now: Instant) -> Out {
++        let mut out = self.expire(now);
++        let packet = match Packet::decode(datagram) {
++            Ok(p) => p,
++            Err(g6mp_proto::DecodeError::Version(_)) => {
++                let r = Packet::new(
++                    0,
++                    Message::Refused {
++                        reason: RefuseReason::Version,
++                    },
++                );
++                out.push((from, r.encode()));
++                return out;
++            }
++            // Not ours: say nothing (no amplification for spoofed sources).
++            Err(_) => return out,
++        };
++        if matches!(packet.message, Message::State(_) | Message::Bye)
++            && !self
++                .players
++                .get(&from)
++                .is_some_and(|p| p.id == packet.sender && traffic_tag(datagram) == Some(p.tag))
++        {
++            return out;
++        }
++        match packet.message {
++            Message::Hello { secret, name } if packet.sender == 0 => {
++                if let Some(probe) = Probe::parse(datagram) {
++                    self.hello(from, secret, name, probe, now, &mut out)
++                }
++            }
++            Message::State(state) => self.state(from, packet.sender, state, now, &mut out),
++            Message::Bye => {
++                if let Some(p) = self.players.remove(&from) {
++                    self.departure(from, p.id, &mut out);
++                }
++            }
++            // Relay-to-client messages coming from a client are ignored.
++            _ => {}
++        }
++        out
++    }
++
++    fn hello(
++        &mut self,
++        from: SocketAddr,
++        secret: u64,
++        name: String,
++        probe: Probe,
++        now: Instant,
++        out: &mut Out,
++    ) {
++        if secret != self.secret && Some(secret) != self.old_secret {
++            out.push((from, probe.refused(RefuseReason::BadSecret)));
++            return;
++        }
++        let started = probe.started;
++        if let Some(p) = self.players.get_mut(&from) {
++            if started < p.started {
++                return;
++            }
++            if started == p.started {
++                if (probe.number == 0) != (p.tag == 0) {
++                    return;
++                }
++                p.last_seen = now;
++                out.push((from, probe.welcome(p.id, p.tag)));
++                return;
++            }
++            let previous = self.players.remove(&from).unwrap();
++            self.departure(from, previous.id, out);
++        }
++        if self.players.len() >= self.max_players || self.next_id == 0 {
++            out.push((from, probe.refused(RefuseReason::Full)));
++            return;
++        }
++        let id = self.next_id;
++        // Never reuse an id during this process, including at u32 exhaustion.
++        self.next_id = self.next_id.wrapping_add(1);
++        // Per-admission discriminator for stale datagrams, not a credential.
++        // Reuse on keepalives only, even if a new process reissues the ID.
++        let tag = if probe.number == 0 {
++            0
++        } else {
++            std::collections::hash_map::RandomState::new()
++                .hash_one((from, id, started))
++                .max(1)
++        };
++        out.push((from, probe.welcome(id, tag)));
++        // Tell the newcomer who is here, and everyone else about the newcomer.
++        for p in self.players.values() {
++            out.push((
++                from,
++                tagged(
++                    &Packet::new(
++                        0,
++                        Message::Joined {
++                            id: p.id,
++                            name: p.name.clone(),
++                        },
++                    ),
++                    tag,
++                ),
++            ));
++        }
++        let joined = Packet::new(
++            0,
++            Message::Joined {
++                id,
++                name: name.clone(),
++            },
++        );
++        self.to_others(from, &joined, out);
++        self.players.insert(
++            from,
++            Player {
++                id,
++                started,
++                tag,
++                name,
++                last_seen: now,
++                last_seq: None,
++                window_start: now,
++                in_window: 0,
++            },
++        );
++    }
++
++    fn state(
++        &mut self,
++        from: SocketAddr,
++        sender: u32,
++        state: PlayerState,
++        now: Instant,
++        out: &mut Out,
++    ) {
++        let Some(p) = self.players.get_mut(&from) else {
++            return;
++        };
++        if sender != p.id || !acceptable(&state) {
++            return;
++        }
++        if now.duration_since(p.window_start) >= Duration::from_secs(1) {
++            p.window_start = now;
++            p.in_window = 0;
++        }
++        p.in_window += 1;
++        if p.in_window > MAX_RATE {
++            return;
++        }
++        // Drop reordered or repeated samples (wrapping compare).
++        if let Some(last) = p.last_seq
++            && state.seq.wrapping_sub(last) as i32 <= 0
++        {
++            return;
++        }
++        p.last_seen = now;
++        p.last_seq = Some(state.seq);
++        let id = p.id;
++        if let Some(car) = &mut self.car {
++            let states = car.update(id, state, now);
++            self.broadcast(states, out);
++        } else {
++            self.to_others(from, &Packet::new(id, Message::State(state)), out);
++        }
++    }
++
++    /// Removes players silent for [`TIMEOUT`] and tells the others.
++    pub fn expire(&mut self, now: Instant) -> Out {
++        let gone: Vec<SocketAddr> = self
++            .players
++            .iter()
++            .filter(|(_, p)| now.duration_since(p.last_seen) >= TIMEOUT)
++            .map(|(&a, _)| a)
++            .collect();
++        let mut out = Vec::new();
++        for a in gone {
++            if let Some(p) = self.players.remove(&a) {
++                self.departure(a, p.id, &mut out);
++            }
++        }
++        if let Some(car) = &mut self.car {
++            let updates = car.expire(now);
++            self.broadcast(updates, &mut out);
++        }
++        out
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const SECRET: u64 = 42;
++
++    fn addr(port: u16) -> SocketAddr {
++        SocketAddr::from(([127, 0, 0, 1], port))
++    }
++
++    fn hello(name: &str, secret: u64) -> Vec<u8> {
++        Packet::new(
++            0,
++            Message::Hello {
++                secret,
++                name: name.into(),
++            },
++        )
++        .encode()
++    }
++
++    fn state(seq: u32, x: f32) -> Vec<u8> {
++        state_as(1, seq, x)
++    }
++
++    fn state_as(id: u32, seq: u32, x: f32) -> Vec<u8> {
++        Packet::new(
++            id,
++            Message::State(PlayerState {
++                seq,
++                pos: [x, 10.0, 0.0],
++                ..Default::default()
++            }),
++        )
++        .encode()
++    }
++
++    fn decode(out: &Out) -> Vec<(SocketAddr, Packet)> {
++        out.iter()
++            .map(|(a, b)| (*a, Packet::decode(b).unwrap()))
++            .collect()
++    }
++
++    #[test]
++    fn accepts_old_secret_in_transition() {
++        let t = Instant::now();
++        let mut r = Relay::new(SECRET, 8).with_old_secret(Some(7));
++        assert!(matches!(
++            decode(&r.receive(addr(1), &hello("A", SECRET), t))[0]
++                .1
++                .message,
++            Message::Welcome { .. }
++        ));
++        assert!(matches!(
++            decode(&r.receive(addr(2), &hello("B", 7), t))[0].1.message,
++            Message::Welcome { .. }
++        ));
++        assert!(matches!(
++            decode(&r.receive(addr(3), &hello("C", 8), t))[0].1.message,
++            Message::Refused {
++                reason: RefuseReason::BadSecret
++            }
++        ));
++    }
++
++    #[test]
++    fn two_players_see_each_other() {
++        let mut r = Relay::new(SECRET, 8);
++        let t = Instant::now();
++        let a = decode(&r.receive(addr(1), &hello("A", SECRET), t));
++        assert_eq!(
++            a,
++            vec![(addr(1), Packet::new(0, Message::Welcome { id: 1 }))]
++        );
++        let b = decode(&r.receive(addr(2), &hello("B", SECRET), t));
++        assert!(b.contains(&(addr(2), Packet::new(0, Message::Welcome { id: 2 }))));
++        assert!(b.contains(&(
++            addr(2),
++            Packet::new(
++                0,
++                Message::Joined {
++                    id: 1,
++                    name: "A".into()
++                }
++            )
++        )));
++        assert!(b.contains(&(
++            addr(1),
++            Packet::new(
++                0,
++                Message::Joined {
++                    id: 2,
++                    name: "B".into()
++                }
++            )
++        )));
++
++        // A's state reaches B only; a mismatched session id is rejected.
++        assert!(r.receive(addr(1), &state_as(999, 1, 5.0), t).is_empty());
++        let s = decode(&r.receive(addr(1), &state(1, 5.0), t));
++        assert_eq!(s.len(), 1);
++        assert_eq!(s[0].0, addr(2));
++        assert_eq!(s[0].1.sender, 1);
++    }
++
++    #[test]
++    fn strangers_and_old_samples_are_dropped() {
++        let mut r = Relay::new(SECRET, 8);
++        let t = Instant::now();
++        let refused = decode(&r.receive(addr(1), &hello("X", 1), t));
++        assert_eq!(
++            refused[0].1.message,
++            Message::Refused {
++                reason: RefuseReason::BadSecret
++            }
++        );
++        assert_eq!(r.player_count(), 0);
++        // State from an unknown address: nothing.
++        assert!(r.receive(addr(1), &state(1, 0.0), t).is_empty());
++        // Garbage: nothing.
++        assert!(r.receive(addr(1), b"hello world, not ours", t).is_empty());
++
++        r.receive(addr(1), &hello("A", SECRET), t);
++        r.receive(addr(2), &hello("B", SECRET), t);
++        assert_eq!(r.receive(addr(1), &state(5, 1.0), t).len(), 1);
++        assert!(
++            r.receive(addr(1), &state(4, 1.0), t).is_empty(),
++            "older seq"
++        );
++        assert!(
++            r.receive(addr(1), &state(5, 1.0), t).is_empty(),
++            "repeated seq"
++        );
++        assert_eq!(r.receive(addr(1), &state(6, 1.0), t).len(), 1);
++        assert!(
++            r.receive(addr(1), &state(7, f32::NAN), t).is_empty(),
++            "non-finite"
++        );
++    }
++
++    #[test]
++    fn full_rate_limit_and_timeout() {
++        let mut r = Relay::new(SECRET, 2);
++        let t = Instant::now();
++        r.receive(addr(1), &hello("A", SECRET), t);
++        r.receive(addr(2), &hello("B", SECRET), t);
++        let full = decode(&r.receive(addr(3), &hello("C", SECRET), t));
++        assert_eq!(
++            full[0].1.message,
++            Message::Refused {
++                reason: RefuseReason::Full
++            }
++        );
++
++        let sent = (1..=MAX_RATE + 10)
++            .filter(|&s| !r.receive(addr(1), &state(s, 0.0), t).is_empty())
++            .count();
++        assert_eq!(sent, MAX_RATE as usize);
++
++        // B keeps talking, A goes silent: A expires and B hears Bye from id 1.
++        let later = t + TIMEOUT;
++        r.receive(
++            addr(2),
++            &state_as(2, 1, 0.0),
++            later - Duration::from_secs(1),
++        );
++        let bye = decode(&r.expire(later));
++        assert_eq!(bye, vec![(addr(2), Packet::new(1, Message::Bye))]);
++        assert_eq!(r.player_count(), 1);
++    }
++
++    #[test]
++    fn reused_address_rejects_old_session_state_and_bye() {
++        let t = Instant::now();
++        let mut r = Relay::new(SECRET, 9);
++        r.receive(addr(1), &hello("A", SECRET), t);
++        r.receive(addr(2), &hello("B", SECRET), t);
++        r.receive(addr(1), &Packet::new(1, Message::Bye).encode(), t);
++        r.receive(addr(1), &hello("A again", SECRET), t);
++        assert!(r.receive(addr(1), &state_as(1, 100, 5.0), t).is_empty());
++        assert!(
++            r.receive(addr(1), &Packet::new(1, Message::Bye).encode(), t)
++                .is_empty()
++        );
++        assert_eq!(r.player_count(), 2);
++        assert_eq!(r.receive(addr(1), &state_as(3, 1, 5.0), t).len(), 1);
++    }
++
++    #[test]
++    fn restarted_shared_car_rejects_old_driver_even_with_same_ids_and_addresses() {
++        use g6mp_proto::ride::{COMMAND, DRIVER};
++        let now = Instant::now();
++        let connect = |relay: &mut Relay, id: u16| {
++            let probe = Probe {
++                started: 50,
++                number: 3,
++            };
++            let request = probe.hello(&Packet::decode(&hello("peer", SECRET)).unwrap());
++            let out = relay.receive(addr(id), &request, now);
++            assert_eq!(
++                decode(&out)[0].1.message,
++                Message::Welcome { id: id.into() }
++            );
++            let tag = probe.reply(&out[0].1, false).unwrap();
++            assert_ne!(tag, 0);
++            tag
++        };
++        let mut original = Relay::new(SECRET, 2).with_shared_car();
++        let old_driver = connect(&mut original, 1);
++        let mut relay = Relay::new(SECRET, 2).with_shared_car();
++        let first = connect(&mut relay, 1);
++        let second = connect(&mut relay, 2);
++        assert_ne!(old_driver, first);
++        assert_ne!(first, second);
++        let drive = |id, seq, tag| {
++            tagged(
++                &Packet::new(
++                    id,
++                    Message::State(PlayerState {
++                        seq,
++                        flags: DRIVER,
++                        pos: [10., 10., 0.],
++                        ..Default::default()
++                    }),
++                ),
++                tag,
++            )
++        };
++        assert!(
++            !original
++                .receive(addr(1), &drive(1, 1000, old_driver), now)
++                .is_empty()
++        );
++        for bad in [old_driver, second, 0] {
++            assert!(relay.receive(addr(1), &drive(1, 1000, bad), now).is_empty());
++            assert!(
++                relay
++                    .receive(addr(1), &tagged(&Packet::new(1, Message::Bye), bad), now)
++                    .is_empty()
++            );
++        }
++        assert_eq!(relay.player_count(), 2);
++        let out = relay.receive(addr(2), &drive(2, 1, second), now);
++        for (to, tag) in [(addr(1), first), (addr(2), second)] {
++            let bytes = &out.iter().find(|(a, _)| *a == to).unwrap().1;
++            assert_eq!(traffic_tag(bytes), Some(tag));
++            let packet = Packet::decode(bytes).unwrap();
++            assert_eq!(packet.sender, 2);
++            let Message::State(state) = packet.message else {
++                panic!("missing car")
++            };
++            assert_eq!(state.flags & COMMAND, DRIVER);
++        }
++        let out = relay.receive(addr(2), &tagged(&Packet::new(2, Message::Bye), second), now);
++        assert_eq!(
++            out[0],
++            (addr(1), tagged(&Packet::new(2, Message::Bye), first))
++        );
++    }
++
++    #[test]
++    fn abrupt_restart_on_same_socket_releases_seat_and_resets_sequence() {
++        use g6mp_proto::ride::DRIVER;
++        let t = Instant::now();
++        let mut r = Relay::new(SECRET, 2).with_shared_car();
++        let join = |n: u64| {
++            let mut bytes = hello("A", SECRET);
++            bytes.extend_from_slice(b"VWS1");
++            bytes.extend_from_slice(&n.to_le_bytes());
++            bytes
++        };
++        r.receive(addr(1), &join(10), t);
++        r.receive(addr(2), &hello("B", SECRET), t);
++        let drive = PlayerState {
++            seq: 2400,
++            flags: DRIVER,
++            pos: [10.0, 10.0, 0.0],
++            ..Default::default()
++        };
++        r.receive(addr(1), &Packet::new(1, Message::State(drive)).encode(), t);
++        let retry = decode(&r.receive(addr(1), &join(10), t));
++        assert_eq!(retry[0].1.message, Message::Welcome { id: 1 });
++        let new = decode(&r.receive(addr(1), &join(11), t));
++        assert!(new.contains(&(addr(2), Packet::new(1, Message::Bye))));
++        assert!(new.contains(&(addr(1), Packet::new(0, Message::Welcome { id: 3 }))));
++        assert!(r.receive(addr(1), &join(10), t).is_empty());
++        assert!(r.receive(addr(1), &state_as(1, 2401, 50.0), t).is_empty());
++        let first = decode(&r.receive(addr(1), &state_as(3, 1, 10.0), t));
++        assert_eq!(first.len(), 2);
++        for (_, p) in first {
++            assert_eq!(p.sender, 3);
++            let Message::State(state) = p.message else {
++                panic!("no fresh state")
++            };
++            assert_eq!(state.flags & g6mp_proto::ride::COMMAND, 0);
++        }
++    }
++
++    #[test]
++    fn keepalives_cannot_hold_a_seat_without_valid_samples() {
++        use g6mp_proto::ride::*;
++        for stalled in [1, 2] {
++            let mut r = Relay::new(SECRET, 2).with_shared_car();
++            let start = Instant::now();
++            let input = |id, seq, flags| {
++                Packet::new(
++                    id,
++                    Message::State(PlayerState {
++                        seq,
++                        flags,
++                        pos: [12., 18., 2.],
++                        vel: [2., 0., 0.],
++                        ..Default::default()
++                    }),
++                )
++                .encode()
++            };
++            let active = 3 - stalled;
++            let stale_addr = addr(stalled as u16);
++            let active_addr = addr(active as u16);
++            r.receive(addr(1), &hello("A", SECRET), start);
++            r.receive(addr(2), &hello("B", SECRET), start);
++            r.receive(addr(1), &input(1, 1, DRIVER), start);
++            r.receive(addr(2), &input(2, 1, PASSENGER | stamp(1)), start);
++            let before = start + TIMEOUT - Duration::from_millis(1);
++            r.receive(stale_addr, &hello("still connected", SECRET), before);
++            assert!(
++                r.receive(stale_addr, &input(stalled, 1, stamp(2)), before)
++                    .is_empty()
++            );
++            // A stationary player still transmits fresh samples.
++            r.receive(active_addr, &input(active, 2, stamp(2)), before);
++            let now = start + TIMEOUT;
++            let updates = decode(&r.expire(now));
++            assert_eq!(r.player_count(), 2);
++            assert_eq!(updates.len(), 4, "each side must learn both current roles");
++            let retained = if active == 1 { DRIVER } else { PASSENGER };
++            for to in [active_addr, stale_addr] {
++                for (who, role) in [(stalled, 0), (active, retained)] {
++                    assert!(updates.iter().any(|(a,p)| *a == to && p.sender == who &&
++                        matches!(p.message, Message::State(s) if s.flags == stamp(3) | role && s.vel == [0.; 3])));
++                }
++            }
++            assert!(r.expire(now).is_empty(), "release should occur once");
++            let stale = r.receive(stale_addr, &input(stalled, 2, DRIVER | stamp(2)), now);
++            assert!(
++                decode(&stale)
++                    .iter()
++                    .all(|(_, p)| matches!(p.message, Message::State(s) if s.flags == stamp(3)))
++            );
++            if stalled == 1 {
++                let take = r.receive(active_addr, &input(active, 3, SWITCH | stamp(3)), now);
++                assert_eq!(take.len(), 2);
++                assert!(decode(&take).iter().all(
++                    |(_, p)| matches!(p.message, Message::State(s) if s.flags == stamp(4) | DRIVER)
++                ));
++            }
++        }
++    }
++
++    #[test]
++    fn invalid_motion_never_keeps_a_session_alive() {
++        for s in [
++            PlayerState {
++                pos: [f32::NAN, 10.0, 0.0],
++                ..Default::default()
++            },
++            PlayerState {
++                pos: [20_000.0, 10.0, 0.0],
++                ..Default::default()
++            },
++            PlayerState {
++                pos: [5.0, 10.0, 3_000.0],
++                ..Default::default()
++            },
++            PlayerState {
++                pos: [0.0; 3],
++                ..Default::default()
++            },
++            PlayerState {
++                pos: [5.0, 10.0, 0.0],
++                vel: [100.0, 0.0, 0.0],
++                ..Default::default()
++            },
++            PlayerState {
++                pos: [5.0, 10.0, 0.0],
++                heading: 65.0,
++                ..Default::default()
++            },
++        ] {
++            let t = Instant::now();
++            let mut r = Relay::new(SECRET, 1);
++            r.receive(addr(1), &hello("A", SECRET), t);
++            r.receive(
++                addr(1),
++                &Packet::new(1, Message::State(s)).encode(),
++                t + TIMEOUT / 2,
++            );
++            r.expire(t + TIMEOUT);
++            assert_eq!(
++                r.player_count(),
++                0,
++                "invalid motion refreshed inactivity: {s:?}"
++            );
++        }
++    }
++
++    #[test]
++    fn expiration_precedes_admission_and_late_packets() {
++        let t = Instant::now();
++        let mut r = Relay::new(SECRET, 1);
++        r.receive(addr(1), &hello("A", SECRET), t);
++        r.receive(addr(1), &state(1, 5.0), t + TIMEOUT);
++        assert_eq!(r.player_count(), 0);
++        let out = decode(&r.receive(addr(2), &hello("B", SECRET), t + TIMEOUT));
++        assert!(
++            out.iter()
++                .any(|(_, p)| p.message == Message::Welcome { id: 2 })
++        );
++        let out = decode(&r.receive(addr(3), &hello("C", SECRET), t + TIMEOUT * 2));
++        assert!(
++            out.iter()
++                .any(|(_, p)| p.message == Message::Welcome { id: 3 })
++        );
++    }
++
++    #[test]
++    fn capacity_leaves_only_eight_remote_slots() {
++        let mut r = Relay::new(SECRET, usize::MAX);
++        let t = Instant::now();
++        for port in 1..=9 {
++            r.receive(addr(port), &hello("peer", SECRET), t);
++        }
++        assert_eq!(r.player_count(), 9);
++        assert!(
++            decode(&r.receive(addr(10), &hello("extra", SECRET), t))
++                .iter()
++                .any(|(_, p)| p.message
++                    == Message::Refused {
++                        reason: RefuseReason::Full
++                    })
++        );
++    }
++}
+diff --git a/crates/g6mp-relay/src/main.rs b/crates/g6mp-relay/src/main.rs
+new file mode 100644
+index 0000000..0d538fd
+--- /dev/null
++++ b/crates/g6mp-relay/src/main.rs
+@@ -0,0 +1,92 @@
++//! `g6mp-relay --bind <addr:port> [--max 9]`, secret from the
++//! `G6MP_SECRET` environment variable (required). During a secret change,
++//! `G6MP_SECRET_OLD` (optional) is accepted as well; remove it to end the transition.
++//!
++//! One thread, one UDP socket. Optional private shared-car arbitration.
++
++use std::net::UdpSocket;
++use std::time::{Duration, Instant};
++
++use g6mp_proto::{MAX_DATAGRAM, Recv, recv_one, secret_from};
++use g6mp_relay::{MAX_PLAYERS, Relay};
++
++fn main() -> std::io::Result<()> {
++    let mut bind = String::new();
++    let mut max = MAX_PLAYERS;
++    let mut shared_car = false;
++    let mut args = std::env::args().skip(1);
++    while let Some(a) = args.next() {
++        match a.as_str() {
++            "--shared-car" => shared_car = true,
++            "--bind" => bind = args.next().unwrap_or_default(),
++            "--max" => max = args.next().and_then(|v| v.parse().ok()).unwrap_or_default(),
++            _ => {
++                eprintln!(
++                    "usage: g6mp-relay --bind addr:port [--max n] [--shared-car]  (secret in G6MP_SECRET)"
++                );
++                std::process::exit(2);
++            }
++        }
++    }
++    if bind.is_empty() {
++        eprintln!(
++            "usage: g6mp-relay --bind addr:port [--max n] [--shared-car]  (secret in G6MP_SECRET)"
++        );
++        std::process::exit(2);
++    }
++    if !(1..=MAX_PLAYERS).contains(&max) {
++        eprintln!("--max must be between 1 and {MAX_PLAYERS}");
++        std::process::exit(2);
++    }
++    let Ok(secret) = std::env::var("G6MP_SECRET") else {
++        eprintln!("set G6MP_SECRET to the group's shared secret");
++        std::process::exit(2);
++    };
++    if secret.trim().is_empty() {
++        eprintln!("G6MP_SECRET must contain a nonblank room code");
++        std::process::exit(2);
++    }
++    let socket = UdpSocket::bind(&bind)?;
++    socket.set_read_timeout(Some(Duration::from_millis(500)))?;
++    println!("relay on {}, up to {max} players", socket.local_addr()?);
++    let old = std::env::var("G6MP_SECRET_OLD")
++        .ok()
++        .map(|s| s.trim().to_string())
++        .filter(|s| !s.is_empty());
++    if old.is_some() {
++        println!("also accepting the old secret (G6MP_SECRET_OLD)");
++    }
++    let mut relay = Relay::new(secret_from(secret.trim()), max)
++        .with_process_ids()
++        .with_old_secret(old.as_deref().map(secret_from));
++    if shared_car {
++        relay = relay.with_shared_car();
++    }
++    let mut buf = [0u8; MAX_DATAGRAM];
++    let mut last_count = 0;
++    let mut last_drop_log: Option<Instant> = None;
++    loop {
++        let received = recv_one(&socket, &mut buf);
++        let now = Instant::now();
++        let out = match received {
++            Recv::Got(n, from) => relay.receive(from, &buf[..n], now),
++            Recv::Nothing => relay.expire(now),
++            // A datagram the socket refused (too big, ICMP from an earlier send):
++            // drop it and keep serving. Logged at most once a minute.
++            Recv::Dropped(e) => {
++                if last_drop_log.is_none_or(|t| now.duration_since(t) > Duration::from_secs(60)) {
++                    eprintln!("dropped a datagram: {e}");
++                    last_drop_log = Some(now);
++                }
++                relay.expire(now)
++            }
++        };
++        for (to, bytes) in out {
++            let _ = socket.send_to(&bytes, to);
++        }
++        if relay.player_count() != last_count {
++            last_count = relay.player_count();
++            println!("players: {last_count}");
++        }
++    }
++}
+diff --git a/crates/g6mp-relay/tests/capacity.rs b/crates/g6mp-relay/tests/capacity.rs
+new file mode 100644
+index 0000000..a2759c2
+--- /dev/null
++++ b/crates/g6mp-relay/tests/capacity.rs
+@@ -0,0 +1,197 @@
++//! Sustained deterministic simulation, without wall-clock sleeps or sockets.
++use std::collections::{HashMap, HashSet};
++use std::net::SocketAddr;
++use std::time::{Duration, Instant};
++
++use g6mp_proto::{Message, Packet, PlayerState, RefuseReason, ride};
++use g6mp_relay::{MAX_PLAYERS, Out, Relay};
++
++fn address(index: usize) -> SocketAddr {
++    SocketAddr::from(([127, 0, 0, 1], 30_000 + index as u16))
++}
++
++fn join(relay: &mut Relay, index: usize, now: Instant) -> u32 {
++    let bytes = Packet::new(
++        0,
++        Message::Hello {
++            secret: 42,
++            name: format!("peer{index}"),
++        },
++    )
++    .encode();
++    let out = relay.receive(address(index), &bytes, now);
++    out.iter()
++        .find_map(|(to, bytes)| match Packet::decode(bytes).unwrap().message {
++            Message::Welcome { id } if *to == address(index) => Some(id),
++            _ => None,
++        })
++        .expect("admitted peer")
++}
++
++#[derive(Default)]
++struct Observed {
++    epoch: u16,
++    latest: HashMap<u32, PlayerState>,
++    departed: HashSet<u32>,
++    forwarded: usize,
++}
++
++impl Observed {
++    fn apply(&mut self, out: Out, participants: usize) {
++        // A car operation broadcasts at most two seat states and one exiting
++        // state; a departure can additionally announce one Bye per peer.
++        assert!(out.len() <= participants * 4);
++        let mut samples = HashMap::new();
++        let mut destinations: HashMap<u32, HashSet<SocketAddr>> = HashMap::new();
++        for (to, bytes) in out {
++            let packet = Packet::decode(&bytes).unwrap();
++            match packet.message {
++                Message::State(state) => {
++                    assert!(!self.departed.contains(&packet.sender));
++                    assert!(destinations.entry(packet.sender).or_default().insert(to));
++                    if let Some(previous) = samples.insert(packet.sender, state) {
++                        assert_eq!(previous, state, "all recipients see identical state");
++                    }
++                    self.forwarded += 1;
++                }
++                Message::Bye => {
++                    self.latest.remove(&packet.sender);
++                    self.departed.insert(packet.sender);
++                }
++                other => panic!("unexpected sustained traffic: {other:?}"),
++            }
++        }
++        for (id, state) in samples {
++            assert_eq!(destinations[&id].len(), participants);
++            if let Some(previous) = self.latest.insert(id, state) {
++                assert!(state.seq.wrapping_sub(previous.seq) as i32 > 0);
++            }
++            self.epoch = ride::epoch(state.flags);
++        }
++        let drivers: Vec<_> = self
++            .latest
++            .iter()
++            .filter(|(_, s)| s.flags & ride::COMMAND == ride::DRIVER)
++            .collect();
++        let passengers: Vec<_> = self
++            .latest
++            .iter()
++            .filter(|(_, s)| s.flags & ride::COMMAND == ride::PASSENGER)
++            .collect();
++        assert!(drivers.len() <= 1 && passengers.len() <= 1);
++        if let (Some((_, driver)), Some((_, passenger))) = (drivers.first(), passengers.first()) {
++            assert_eq!(driver.pos, passenger.pos);
++            assert_eq!(driver.vel, passenger.vel);
++            assert_eq!(driver.heading, passenger.heading);
++        }
++    }
++}
++
++#[test]
++fn nine_peers_sustain_skew_wrap_seat_changes_and_timeout_replacement() {
++    let start = Instant::now();
++    let mut relay = Relay::new(42, MAX_PLAYERS).with_shared_car();
++    let mut ids: Vec<_> = (0..MAX_PLAYERS)
++        .map(|i| join(&mut relay, i, start))
++        .collect();
++    let lost_id = ids[1];
++    let mut observed = Observed::default();
++    let mut accepted = 0;
++    for tick in 0..600u32 {
++        let base = start + Duration::from_millis(u64::from(tick) * 50);
++        if tick == 150 {
++            let out = relay.receive(
++                address(9),
++                &Packet::new(
++                    0,
++                    Message::Hello {
++                        secret: 42,
++                        name: "full".into(),
++                    },
++                )
++                .encode(),
++                base,
++            );
++            assert_eq!(out.len(), 1);
++            assert_eq!(
++                Packet::decode(&out[0].1).unwrap().message,
++                Message::Refused {
++                    reason: RefuseReason::Full
++                }
++            );
++        }
++        if tick == 405 {
++            assert_eq!(relay.player_count(), 8);
++            assert!(observed.departed.contains(&lost_id));
++        }
++        if tick == 410 {
++            ids[1] = join(&mut relay, 1, base);
++            assert_ne!(ids[1], lost_id);
++            assert_eq!(relay.player_count(), 9);
++        }
++        if tick == 411 {
++            for message in [
++                Message::Bye,
++                Message::State(PlayerState {
++                    seq: 10_000,
++                    pos: [100.0, 100.0, 2.0],
++                    ..Default::default()
++                }),
++            ] {
++                assert!(
++                    relay
++                        .receive(address(1), &Packet::new(lost_id, message).encode(), base)
++                        .is_empty()
++                );
++            }
++        }
++        // Rotating arrival order and bounded per-peer delivery skew remain
++        // deterministic. Every connected peer sends at 20 Hz across 30 seconds.
++        for rank in 0..MAX_PLAYERS {
++            let peer = (rank + tick as usize) % MAX_PLAYERS;
++            if peer == 1 && (200..410).contains(&tick) {
++                continue;
++            }
++            let now = base + Duration::from_millis(rank as u64 * 3);
++            let command = match (tick, peer) {
++                (1, 0) => ride::DRIVER,
++                (2, 1) => ride::PASSENGER,
++                (100, 0) | (420, 0) => ride::SWITCH,
++                _ => 0,
++            };
++            let state = PlayerState {
++                // Wrap the client sequence early, then continue monotonically.
++                seq: (u32::MAX - 10).wrapping_add(tick),
++                time_ms: tick * 50,
++                pos: [100.0 + tick as f32 * 0.05, 100.0, 2.0],
++                vel: [1.0, 0.0, 0.0],
++                heading: 0.5,
++                flags: 1 | ride::stamp(observed.epoch) | command,
++            };
++            let bytes = Packet::new(ids[peer], Message::State(state)).encode();
++            let out = relay.receive(address(peer), &bytes, now);
++            let participants = relay.player_count();
++            assert!(
++                !out.is_empty(),
++                "valid 20 Hz state was dropped at {tick}/{peer}"
++            );
++            observed.apply(out, participants);
++            accepted += 1;
++            // Delayed duplicates cannot mutate state or refresh a sequence.
++            assert!(relay.receive(address(peer), &bytes, now).is_empty());
++        }
++        if tick == 101 {
++            assert_eq!(observed.latest[&ids[1]].flags & ride::COMMAND, ride::DRIVER);
++            assert_eq!(
++                observed.latest[&ids[0]].flags & ride::COMMAND,
++                ride::PASSENGER
++            );
++        }
++    }
++    assert_eq!(accepted, 600 * 9 - 210);
++    assert_eq!(relay.player_count(), 9);
++    assert_eq!(observed.latest.len(), 9);
++    assert_eq!(observed.latest[&ids[0]].flags & ride::COMMAND, ride::DRIVER);
++    assert_eq!(observed.latest[&ids[1]].flags & ride::COMMAND, 0);
++    assert!(observed.forwarded >= accepted * 8);
++}
+diff --git a/crates/g6mp-relay/tests/oversize.rs b/crates/g6mp-relay/tests/oversize.rs
+new file mode 100644
+index 0000000..241656d
+--- /dev/null
++++ b/crates/g6mp-relay/tests/oversize.rs
+@@ -0,0 +1,55 @@
++//! A datagram larger than the buffer must not stop the relay (WSAEMSGSIZE on Windows).
++
++use std::net::UdpSocket;
++use std::process::{Command, Stdio};
++use std::time::{Duration, Instant};
++
++use g6mp_proto::{MAX_DATAGRAM, Message, Packet, secret_from};
++
++#[test]
++fn relay_survives_an_oversized_datagram() {
++    let port = UdpSocket::bind("127.0.0.1:0")
++        .unwrap()
++        .local_addr()
++        .unwrap()
++        .port();
++    let mut relay = Command::new(env!("CARGO_BIN_EXE_g6mp-relay"))
++        .args(["--bind", &format!("127.0.0.1:{port}")])
++        .env("G6MP_SECRET", "teste")
++        .env_remove("G6MP_SECRET_OLD")
++        .stdout(Stdio::null())
++        .stderr(Stdio::null())
++        .spawn()
++        .unwrap();
++    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
++    client.connect(("127.0.0.1", port)).unwrap();
++    client
++        .set_read_timeout(Some(Duration::from_millis(200)))
++        .unwrap();
++    let hello = Packet::new(
++        0,
++        Message::Hello {
++            secret: secret_from("teste"),
++            name: "jogador1".into(),
++        },
++    )
++    .encode();
++    let mut buf = [0u8; MAX_DATAGRAM];
++    let deadline = Instant::now() + Duration::from_secs(10);
++    let mut welcomed = false;
++    while Instant::now() < deadline && !welcomed {
++        let _ = client.send(&[0x47u8; MAX_DATAGRAM + 100]); // the killer
++        let _ = client.send(&hello);
++        if let Ok(n) = client.recv(&mut buf) {
++            welcomed = matches!(
++                Packet::decode(&buf[..n]).map(|p| p.message),
++                Ok(Message::Welcome { .. })
++            );
++        }
++    }
++    let alive = relay.try_wait().unwrap().is_none();
++    let _ = relay.kill();
++    relay.wait().unwrap();
++    assert!(alive, "relay exited");
++    assert!(welcomed, "no welcome after oversized datagrams");
++}
+diff --git a/crates/g6mp-relay/tests/session.rs b/crates/g6mp-relay/tests/session.rs
+new file mode 100644
+index 0000000..21d5544
+--- /dev/null
++++ b/crates/g6mp-relay/tests/session.rs
+@@ -0,0 +1,360 @@
++//! Real v1 UDP peers against the relay executable, including source-port reuse.
++use g6mp_proto::{MAX_DATAGRAM, Message, Packet, PlayerState, secret_from};
++use std::io::{BufRead, BufReader};
++use std::net::{SocketAddr, UdpSocket};
++use std::process::{Child, Command, Stdio};
++use std::time::Duration;
++
++struct Server(Child);
++impl Drop for Server {
++    fn drop(&mut self) {
++        let _ = self.0.kill();
++        self.0.wait().expect("reap relay child");
++    }
++}
++fn recv(s: &UdpSocket) -> Packet {
++    Packet::decode(&recv_bytes(s)).unwrap()
++}
++fn recv_bytes(s: &UdpSocket) -> Vec<u8> {
++    let mut b = [0; MAX_DATAGRAM];
++    let n = s.recv(&mut b).unwrap();
++    b[..n].to_vec()
++}
++fn send(s: &UdpSocket, id: u32, m: Message) {
++    s.send(&Packet::new(id, m).encode()).unwrap();
++}
++fn hello(s: &UdpSocket) -> u32 {
++    send(
++        s,
++        0,
++        Message::Hello {
++            secret: secret_from("local-test"),
++            name: "peer".into(),
++        },
++    );
++    match recv(s).message {
++        Message::Welcome { id } => id,
++        m => panic!("unexpected {m:?}"),
++    }
++}
++fn motion(seq: u32) -> Message {
++    Message::State(PlayerState {
++        seq,
++        pos: [5.0, 10.0, 2.0],
++        vel: [1.0, 0.0, 0.0],
++        ..Default::default()
++    })
++}
++fn pair(
++    shared: bool,
++) -> (
++    Server,
++    BufReader<std::process::ChildStdout>,
++    UdpSocket,
++    u32,
++    UdpSocket,
++    u32,
++) {
++    let child = Command::new(env!("CARGO_BIN_EXE_g6mp-relay"))
++        .args(["--bind", "127.0.0.1:0"])
++        .args(shared.then_some("--shared-car"))
++        .env("G6MP_SECRET", "local-test")
++        .env_remove("G6MP_SECRET_OLD")
++        .stdout(Stdio::piped())
++        .spawn()
++        .unwrap();
++    let mut server = Server(child);
++    let mut line = String::new();
++    let mut output = BufReader::new(server.0.stdout.take().unwrap());
++    output.read_line(&mut line).unwrap();
++    let address: SocketAddr = line
++        .split_whitespace()
++        .nth(2)
++        .unwrap()
++        .trim_end_matches(',')
++        .parse()
++        .unwrap();
++    assert_ne!(address.port(), 0);
++    let peer = || {
++        let s = UdpSocket::bind("127.0.0.1:0").unwrap();
++        s.connect(address).unwrap();
++        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
++        s
++    };
++    let a = peer();
++    let b = peer();
++    let aid = hello(&a);
++    let bid = hello(&b);
++    assert!(matches!(recv(&a).message, Message::Joined { id, .. } if id == bid));
++    assert!(matches!(recv(&b).message, Message::Joined { id, .. } if id == aid));
++    (server, output, a, aid, b, bid)
++}
++
++#[test]
++fn peers_exchange_leave_rejoin_and_reject_delayed_packets() {
++    let (mut server, _output, a, aid, b, bid) = pair(false);
++    send(&a, aid, motion(1));
++    assert_eq!(recv(&b), Packet::new(aid, motion(1)));
++    send(&b, bid, motion(1));
++    assert_eq!(recv(&a), Packet::new(bid, motion(1)));
++    send(&a, aid, Message::Bye);
++    assert_eq!(recv(&b), Packet::new(aid, Message::Bye));
++    let new_id = hello(&a);
++    assert_ne!(aid, new_id);
++    assert!(matches!(recv(&a).message, Message::Joined { id, .. } if id == bid));
++    assert!(matches!(recv(&b).message, Message::Joined { id, .. } if id == new_id));
++    send(&a, aid, motion(99));
++    send(&a, aid, Message::Bye);
++    send(&a, new_id, motion(1));
++    assert_eq!(recv(&b), Packet::new(new_id, motion(1)));
++    send(&b, bid, motion(2));
++    assert_eq!(recv(&a), Packet::new(bid, motion(2)));
++    send(&a, new_id, Message::Bye);
++    assert_eq!(recv(&b), Packet::new(new_id, Message::Bye));
++    send(&b, bid, Message::Bye);
++    assert!(server.0.try_wait().unwrap().is_none());
++    // Drop kills and waits, including on assertion failures; no orphan process.
++}
++
++#[test]
++fn both_clients_observe_one_driver_and_one_car_through_handoff_and_rejoin() {
++    use g6mp_proto::ride::*;
++    let (_server, _output, a, aid, b, bid) = pair(true);
++    let request = |s: &UdpSocket, id, seq, role, lease, x| {
++        send(
++            s,
++            id,
++            Message::State(PlayerState {
++                seq,
++                flags: role | stamp(lease),
++                pos: [x, 50.0, 0.0],
++                ..Default::default()
++            }),
++        );
++    };
++    let both = |id, role, lease, x| {
++        let packet = recv(&a);
++        assert_eq!(packet, recv(&b), "clients disagreed");
++        assert_eq!(packet.sender, id);
++        let Message::State(pose) = packet.message else {
++            panic!("missing state")
++        };
++        assert_eq!((pose.flags, pose.pos[0]), (role | stamp(lease), x));
++    };
++    request(&a, aid, 1, DRIVER, 0, 100.0);
++    both(aid, DRIVER, 1, 100.0);
++    // Same-seat race, then a distant passenger and finally a valid boarding.
++    request(&b, bid, 1, DRIVER, 0, 100.0);
++    both(bid, 0, 1, 100.0);
++    request(&b, bid, 2, PASSENGER, 1, 200.0);
++    both(bid, 0, 1, 200.0);
++    request(&b, bid, 3, PASSENGER, 1, 101.0);
++    both(aid, DRIVER, 2, 100.0);
++    both(bid, PASSENGER, 2, 100.0);
++    request(&a, aid, 2, 0, 2, 103.0);
++    both(aid, DRIVER, 2, 103.0);
++    both(bid, PASSENGER, 2, 103.0);
++    // No passenger steering or forced swap.
++    for (seq, cmd) in [(4, 0), (5, SWITCH)] {
++        request(&b, bid, seq, cmd, 2, 555.0);
++        both(aid, DRIVER, 2, 103.0);
++        both(bid, PASSENGER, 2, 103.0);
++    }
++    request(&a, aid, 3, SWITCH, 2, 104.0);
++    both(bid, DRIVER, 3, 103.0);
++    both(aid, PASSENGER, 3, 103.0);
++    // Delayed movement from before the handoff must not move the car.
++    request(&b, bid, 6, 0, 2, 600.0);
++    both(bid, DRIVER, 3, 103.0);
++    both(aid, PASSENGER, 3, 103.0);
++    // An acknowledged handoff does not make a stale passenger position
++    // the new car origin. Both peers must see the same correction.
++    request(&b, bid, 7, 0, 3, 600.0);
++    both(bid, DRIVER, 3, 103.0);
++    both(aid, PASSENGER, 3, 103.0);
++    request(&b, bid, 8, 0, 3, 105.0);
++    both(bid, DRIVER, 3, 105.0);
++    both(aid, PASSENGER, 3, 105.0);
++    send(&b, bid, Message::Bye);
++    assert_eq!(recv(&a), Packet::new(bid, Message::Bye));
++    let Message::State(parked) = recv(&a).message else {
++        panic!("no parked passenger")
++    };
++    assert_eq!(parked.flags, PASSENGER | stamp(4));
++    assert_eq!(parked.vel, [0.0; 3]);
++    let fresh = hello(&b);
++    assert_ne!(fresh, bid);
++    assert!(matches!(recv(&b).message, Message::Joined { id, .. } if id == aid));
++    assert!(matches!(recv(&a).message, Message::Joined { id, .. } if id == fresh));
++    request(&b, bid, 9, 0, 3, 600.0);
++    request(&a, aid, 4, SWITCH, 4, 105.0);
++    both(aid, DRIVER, 5, 105.0);
++    request(&a, aid, 5, EXIT, 5, 777.0);
++    both(aid, 0, 6, 105.0);
++}
++
++#[test]
++fn cli_rejects_blank_room_and_unsupported_capacity() {
++    for (secret, max) in [("  ", "9"), ("test", "0"), ("test", "10")] {
++        let result = Command::new(env!("CARGO_BIN_EXE_g6mp-relay"))
++            .args(["--bind", "127.0.0.1:0", "--max", max])
++            .env("G6MP_SECRET", secret)
++            .output()
++            .unwrap();
++        assert_eq!(result.status.code(), Some(2));
++    }
++}
++
++#[test]
++fn mixed_legacy_and_probed_sessions_reject_old_tags_with_current_sender_ids() {
++    use g6mp_proto::session::{Probe, tagged, traffic_tag};
++    let (_server, _output, legacy, legacy_id, upgraded, original_id) = pair(false);
++    let expect_traffic = |socket: &UdpSocket, packet: Packet, tag| {
++        let bytes = recv_bytes(socket);
++        assert_eq!(Packet::decode(&bytes).unwrap(), packet);
++        assert_eq!(traffic_tag(&bytes), Some(tag));
++        assert_eq!(
++            bytes,
++            tagged(&packet, tag),
++            "unexpected compatibility encoding"
++        );
++    };
++    // Old peers still get byte-for-byte original v1 datagrams.
++    send(&legacy, legacy_id, motion(1));
++    expect_traffic(&upgraded, Packet::new(legacy_id, motion(1)), 0);
++
++    let hello_packet = Packet::new(
++        0,
++        Message::Hello {
++            secret: secret_from("local-test"),
++            name: "upgraded".into(),
++        },
++    );
++    let first = Probe {
++        started: 1000,
++        number: 7,
++    };
++    let request = first.hello(&hello_packet);
++    assert_eq!(Probe::parse(&request), Some(first));
++    upgraded.send(&request).unwrap();
++    let welcome = recv_bytes(&upgraded);
++    let first_tag = first.reply(&welcome, false).expect("probed Welcome");
++    assert_ne!(first_tag, 0);
++    assert_eq!(Probe { number: 8, ..first }.reply(&welcome, true), None);
++    let Message::Welcome { id: first_id } = Packet::decode(&welcome).unwrap().message else {
++        panic!("no upgraded Welcome")
++    };
++    assert_ne!(first_id, original_id);
++    expect_traffic(&legacy, Packet::new(original_id, Message::Bye), 0);
++    expect_traffic(
++        &legacy,
++        Packet::new(
++            0,
++            Message::Joined {
++                id: first_id,
++                name: "upgraded".into(),
++            },
++        ),
++        0,
++    );
++    expect_traffic(
++        &upgraded,
++        Packet::new(
++            0,
++            Message::Joined {
++                id: legacy_id,
++                name: "peer".into(),
++            },
++        ),
++        first_tag,
++    );
++
++    send(&legacy, legacy_id, motion(2));
++    expect_traffic(&upgraded, Packet::new(legacy_id, motion(2)), first_tag);
++    upgraded
++        .send(&tagged(&Packet::new(first_id, motion(1)), first_tag))
++        .unwrap();
++    expect_traffic(&legacy, Packet::new(first_id, motion(1)), 0);
++
++    // A new request number is a keepalive, not another membership.
++    let keepalive = Probe { number: 8, ..first };
++    upgraded.send(&keepalive.hello(&hello_packet)).unwrap();
++    let reply = recv_bytes(&upgraded);
++    assert_eq!(keepalive.reply(&reply, true), Some(first_tag));
++    assert_eq!(
++        Packet::decode(&reply).unwrap().message,
++        Message::Welcome { id: first_id }
++    );
++
++    // A newer start on this same UDP address replaces its session and tag.
++    let fresh = Probe {
++        started: 2000,
++        number: 9,
++    };
++    upgraded.send(&fresh.hello(&hello_packet)).unwrap();
++    let reply = recv_bytes(&upgraded);
++    let fresh_tag = fresh.reply(&reply, true).expect("fresh tagged admission");
++    assert_ne!(fresh_tag, 0);
++    assert_ne!(fresh_tag, first_tag);
++    let Message::Welcome { id: fresh_id } = Packet::decode(&reply).unwrap().message else {
++        panic!("no fresh Welcome")
++    };
++    assert_ne!(fresh_id, first_id);
++    expect_traffic(&legacy, Packet::new(first_id, Message::Bye), 0);
++    expect_traffic(
++        &legacy,
++        Packet::new(
++            0,
++            Message::Joined {
++                id: fresh_id,
++                name: "upgraded".into(),
++            },
++        ),
++        0,
++    );
++    expect_traffic(
++        &upgraded,
++        Packet::new(
++            0,
++            Message::Joined {
++                id: legacy_id,
++                name: "peer".into(),
++            },
++        ),
++        fresh_tag,
++    );
++
++    // Deliberately claim the CORRECT new player ID with the old tag. Checking
++    // sender alone cannot protect either the state watermark or the membership.
++    upgraded
++        .send(&tagged(&Packet::new(fresh_id, motion(999)), first_tag))
++        .unwrap();
++    upgraded
++        .send(&tagged(&Packet::new(fresh_id, Message::Bye), first_tag))
++        .unwrap();
++    upgraded
++        .send(&tagged(&Packet::new(fresh_id, motion(1)), fresh_tag))
++        .unwrap();
++    expect_traffic(&legacy, Packet::new(fresh_id, motion(1)), 0);
++
++    // A pinned upgraded socket cannot downgrade to untagged gameplay either.
++    send(&upgraded, fresh_id, motion(998));
++    send(&upgraded, fresh_id, Message::Bye);
++    upgraded
++        .send(&tagged(&Packet::new(fresh_id, motion(2)), fresh_tag))
++        .unwrap();
++    expect_traffic(&legacy, Packet::new(fresh_id, motion(2)), 0);
++    upgraded.send(&first.hello(&hello_packet)).unwrap();
++    send(&legacy, legacy_id, motion(3));
++    expect_traffic(&upgraded, Packet::new(legacy_id, motion(3)), fresh_tag);
++    upgraded
++        .send(&tagged(&Packet::new(fresh_id, motion(3)), fresh_tag))
++        .unwrap();
++    expect_traffic(&legacy, Packet::new(fresh_id, motion(3)), 0);
++
++    // Valid tagged leave still works and remains legacy encoded at that peer.
++    upgraded
++        .send(&tagged(&Packet::new(fresh_id, Message::Bye), fresh_tag))
++        .unwrap();
++    expect_traffic(&legacy, Packet::new(fresh_id, Message::Bye), 0);
++}
