@@ -93,5 +93,8 @@ the client log, put `1 driver` or `1 passenger` in `g6mp-seat.txt` beside that
 client's configuration. Use a higher number for each subsequent command, such as
 `2 switch` or `3 exit`. Each client needs a separate directory. Commands left
 from an earlier session are ignored. The relay assigns seats and shares a pose.
+Ten seconds without a valid position update releases the affected seat even if
+the connection is still alive. Sending a fresh stationary pose keeps the seat.
+After a driver timeout the passenger can request a switch to take the wheel.
 Vehicle rendering, seat attachments and character animations still need in-game
 verification.

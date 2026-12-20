@@ -863,18 +863,24 @@ index 0000000..2a631b7
 +workspace = true
 diff --git a/crates/g6mp-relay/src/car.rs b/crates/g6mp-relay/src/car.rs
 new file mode 100644
-index 0000000..279dd36
+index 0000000..97e52c4
 --- /dev/null
 +++ b/crates/g6mp-relay/src/car.rs
-@@ -0,0 +1,136 @@
+@@ -0,0 +1,212 @@
 +//! Optional one-car room. Only the relay assigns seats. The first driver
 +//! establishes the parked position. No vehicle assets or game handles travel.
 +use g6mp_proto::{PlayerState, ride::*};
 +use std::time::{Duration, Instant};
 +
++#[derive(Clone, Copy, Debug)]
++struct Occupant {
++    id: u32,
++    last_sample: Instant,
++}
++
 +#[derive(Default, Debug)]
 +pub(crate) struct Car {
-+    seats: [Option<u32>; 2],
++    seats: [Option<Occupant>; 2],
 +    parked: Option<PlayerState>,
 +    epoch: u16,
 +    revision: u32,
@@ -883,7 +889,9 @@ index 0000000..279dd36
 +
 +impl Car {
 +    fn seat(&self, id: u32) -> Option<usize> {
-+        self.seats.iter().position(|&s| s == Some(id))
++        self.seats
++            .iter()
++            .position(|s| s.is_some_and(|p| p.id == id))
 +    }
 +
 +    fn changed(&mut self) {
@@ -898,6 +906,27 @@ index 0000000..279dd36
 +        self.seats[i] = None;
 +        self.changed();
 +        true
++    }
++
++    // A live socket can outlast a stalled game. Only accepted State samples
++    // renew a seat. Expire both seats atomically, even if the room stays live.
++    pub(crate) fn expire(&mut self, now: Instant) -> Vec<(u32, PlayerState)> {
++        let mut released = [None; 2];
++        for (seat, old) in self.seats.iter_mut().zip(&mut released) {
++            if seat.is_some_and(|p| now.duration_since(p.last_sample) >= super::TIMEOUT) {
++                *old = seat.take();
++            }
++        }
++        if released.iter().all(Option::is_none) {
++            return Vec::new();
++        }
++        self.changed();
++        let mut out = self.occupants();
++        let mut pose = self.parked.expect("an occupied seat has a parked pose");
++        pose.flags = stamp(self.epoch);
++        pose.seq = self.revision;
++        out.extend(released.into_iter().flatten().map(|p| (p.id, pose)));
++        out
 +    }
 +
 +    pub(crate) fn update(
@@ -917,6 +946,13 @@ index 0000000..279dd36
 +        let request = input.flags & COMMAND;
 +        let current = epoch(input.flags) == self.epoch;
 +        let previous = self.seat(id);
++        let occupant = Occupant {
++            id,
++            last_sample: now,
++        };
++        if let Some(i) = previous {
++            self.seats[i] = Some(occupant);
++        }
 +        input.flags &= !RESERVED;
 +        match (previous, request) {
 +            (None, DRIVER | PASSENGER) => {
@@ -931,7 +967,7 @@ index 0000000..279dd36
 +                });
 +                if nearby && self.seats[i].is_none() && current {
 +                    self.parked.get_or_insert(input);
-+                    self.seats[i] = Some(id);
++                    self.seats[i] = Some(occupant);
 +                    self.changed();
 +                }
 +            }
@@ -975,14 +1011,54 @@ index 0000000..279dd36
 +        if let Some(mut state) = self.parked {
 +            state.seq = self.revision;
 +            for (i, &seat) in self.seats.iter().enumerate() {
-+                if let Some(id) = seat {
++                if let Some(p) = seat {
 +                    state.flags = stamp(self.epoch) | if i == 0 { DRIVER } else { PASSENGER };
-+                    out.push((id, state));
++                    out.push((p.id, state));
 +                }
 +            }
 +        }
 +        out
 +    }
++}
++
++#[test]
++fn simultaneous_stalls_release_both_seats_in_one_revision() {
++    let t = Instant::now();
++    let mut car = Car::default();
++    let state = |flags| PlayerState {
++        flags,
++        pos: [30., 31., 2.],
++        ..Default::default()
++    };
++    car.update(1, state(DRIVER), t);
++    car.update(2, state(PASSENGER | stamp(1)), t);
++    let cutoff = t + super::TIMEOUT;
++    let updates = car.expire(cutoff);
++    assert_eq!(updates.len(), 2);
++    assert_eq!(updates[0].1.seq, updates[1].1.seq);
++    assert!(updates.iter().all(|(_, p)| p.flags == stamp(3)));
++    assert!(car.expire(cutoff).is_empty());
++    let fresh = car.update(3, state(DRIVER | stamp(3)), cutoff);
++    assert_eq!(fresh.len(), 1);
++    assert_eq!(fresh[0].1.flags, stamp(4) | DRIVER);
++}
++
++#[test]
++fn a_handoff_does_not_extend_the_new_drivers_last_sample() {
++    let t = Instant::now();
++    let mut car = Car::default();
++    let state = |flags| PlayerState {
++        flags,
++        pos: [30., 31., 2.],
++        ..Default::default()
++    };
++    car.update(1, state(DRIVER), t);
++    car.update(2, state(PASSENGER | stamp(1)), t);
++    car.update(1, state(SWITCH | stamp(2)), t + Duration::from_secs(8));
++    let updates = car.expire(t + super::TIMEOUT);
++    assert_eq!(updates.len(), 2);
++    assert_eq!(car.seat(1), Some(1));
++    assert_eq!(car.seat(2), None);
 +}
 +
 +#[test]
@@ -1005,10 +1081,10 @@ index 0000000..279dd36
 +}
 diff --git a/crates/g6mp-relay/src/lib.rs b/crates/g6mp-relay/src/lib.rs
 new file mode 100644
-index 0000000..4d55d51
+index 0000000..911d011
 --- /dev/null
 +++ b/crates/g6mp-relay/src/lib.rs
-@@ -0,0 +1,625 @@
+@@ -0,0 +1,691 @@
 +//! The relay's logic, free of sockets so it can be tested: feed it
 +//! datagrams with their source address and the current time, send what it
 +//! returns.
@@ -1320,6 +1396,10 @@ index 0000000..4d55d51
 +                self.departure(a, p.id, &mut out);
 +            }
 +        }
++        if let Some(car) = &mut self.car {
++            let updates = car.expire(now);
++            self.broadcast(updates, &mut out);
++        }
 +        out
 +    }
 +}
@@ -1547,6 +1627,68 @@ index 0000000..4d55d51
 +                panic!("no fresh state")
 +            };
 +            assert_eq!(state.flags & g6mp_proto::ride::COMMAND, 0);
++        }
++    }
++
++    #[test]
++    fn keepalives_cannot_hold_a_seat_without_valid_samples() {
++        use g6mp_proto::ride::*;
++        for stalled in [1, 2] {
++            let mut r = Relay::new(SECRET, 2).with_shared_car();
++            let start = Instant::now();
++            let input = |id, seq, flags| {
++                Packet::new(
++                    id,
++                    Message::State(PlayerState {
++                        seq,
++                        flags,
++                        pos: [12., 18., 2.],
++                        vel: [2., 0., 0.],
++                        ..Default::default()
++                    }),
++                )
++                .encode()
++            };
++            let active = 3 - stalled;
++            let stale_addr = addr(stalled as u16);
++            let active_addr = addr(active as u16);
++            r.receive(addr(1), &hello("A", SECRET), start);
++            r.receive(addr(2), &hello("B", SECRET), start);
++            r.receive(addr(1), &input(1, 1, DRIVER), start);
++            r.receive(addr(2), &input(2, 1, PASSENGER | stamp(1)), start);
++            let before = start + TIMEOUT - Duration::from_millis(1);
++            r.receive(stale_addr, &hello("still connected", SECRET), before);
++            assert!(
++                r.receive(stale_addr, &input(stalled, 1, stamp(2)), before)
++                    .is_empty()
++            );
++            // A stationary player still transmits fresh samples.
++            r.receive(active_addr, &input(active, 2, stamp(2)), before);
++            let now = start + TIMEOUT;
++            let updates = decode(&r.expire(now));
++            assert_eq!(r.player_count(), 2);
++            assert_eq!(updates.len(), 4, "each side must learn both current roles");
++            let retained = if active == 1 { DRIVER } else { PASSENGER };
++            for to in [active_addr, stale_addr] {
++                for (who, role) in [(stalled, 0), (active, retained)] {
++                    assert!(updates.iter().any(|(a,p)| *a == to && p.sender == who &&
++                        matches!(p.message, Message::State(s) if s.flags == stamp(3) | role && s.vel == [0.; 3])));
++                }
++            }
++            assert!(r.expire(now).is_empty(), "release should occur once");
++            let stale = r.receive(stale_addr, &input(stalled, 2, DRIVER | stamp(2)), now);
++            assert!(
++                decode(&stale)
++                    .iter()
++                    .all(|(_, p)| matches!(p.message, Message::State(s) if s.flags == stamp(3)))
++            );
++            if stalled == 1 {
++                let take = r.receive(active_addr, &input(active, 3, SWITCH | stamp(3)), now);
++                assert_eq!(take.len(), 2);
++                assert!(decode(&take).iter().all(
++                    |(_, p)| matches!(p.message, Message::State(s) if s.flags == stamp(4) | DRIVER)
++                ));
++            }
 +        }
 +    }
 +
