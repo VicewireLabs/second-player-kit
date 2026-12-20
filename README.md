@@ -75,6 +75,13 @@ isolated tree, and runs launcher, plugin and synthetic network tests. The game
 is never started. Use `-CheckOnly` with Join.ps1 for local installation checks.
 The room code is only checked when a code file is supplied.
 
+Before a multiplayer join, the launcher checks the selected title's x64
+executable header and build timestamp against the plugin. It also checks
+the optional `shvi/script_heap.txt` override. The plugin accepts no file,
+an empty file or the value `2` with surrounding spaces, tabs or line breaks
+within 256 bytes. Preflight never edits these files. A matching header does
+not verify the full title image, plugin loading or gameplay.
+
 For private replica tests, `-IndependentPeds` selects the plugin's per-peer
 mode and disables the single NPC ghost. It requires an existing local
 `shvi\remote_models.txt` allowlist. Use `-CheckOnly -IndependentPeds` to

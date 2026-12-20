@@ -2,11 +2,23 @@
 import json
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def title_header(stamp=1794606036, machine=0x8664, characteristics=0x22):
+    """Header-only PE fixture. No sections, entry point or executable code."""
+    data = bytearray(512)
+    data[:2] = b"MZ"
+    struct.pack_into("<I", data, 60, 128)
+    struct.pack_into("<4sHHIIIHH", data, 128, b"PE\0\0", machine, 0, stamp,
+                     0, 0, 240, characteristics)
+    struct.pack_into("<H", data, 152, 0x20B)
+    return bytes(data)
 
 
 class JoinTests(unittest.TestCase):
@@ -21,6 +33,7 @@ class JoinTests(unittest.TestCase):
             path = self.root / rel
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"placeholder")
+        (self.game / "game_scarlett_master.exe").write_bytes(title_header())
         shutil.copyfile(ROOT / "runtime/Join.ps1", self.root / "Join.ps1")
         (self.root / "code.txt").write_text("test-only-room", encoding="utf-8")
         (self.root / "scripts/play-foxhound.ps1").write_text('''
@@ -268,6 +281,46 @@ try { & "$PSScriptRoot/Join.ps1" @options } catch { Write-Output $_.Exception.Me
                     self.assertEqual(meet.read_bytes(), b"42 24 12")
                     self.assertEqual(models.read_bytes(), original_models)
                     self.assertFalse((self.root / "friend.cfg").exists())
+
+    def test_wrong_or_truncated_title_stops_before_settings_and_code(self):
+        image = self.game / "game_scarlett_master.exe"
+        for data in (b"", b"not a title", title_header()[:150], title_header(0),
+                     title_header(1794606035), title_header(machine=0x14C),
+                     title_header(characteristics=0x2022)):
+            with self.subTest(size=len(data)):
+                image.write_bytes(data)
+                result = self.run_join({"CheckOnly": True, "CodeFile": "missing"})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("title build", result.stdout)
+                self.assertEqual(image.read_bytes(), data)
+                self.assertFalse((self.root / "invoked").exists())
+                self.assertFalse((self.root / "friend.cfg").exists())
+                self.assertFalse((self.game / "shvi/remote.txt").exists())
+        self.assertNotEqual(self.run_join().returncode, 0)
+        self.assertFalse((self.root / "invoked").exists())
+
+    def test_plugin_heap_override_must_match_before_the_room_prompt(self):
+        heap = self.game / "shvi/script_heap.txt"
+        for value in (b"auto", b"0", b"1", b"off", b" ", b"2\x00", b"\xef\xbb\xbf2", b"2" + b" " * 256):
+            with self.subTest(value=value[:8]):
+                heap.write_bytes(value)
+                result = self.run_join({"CheckOnly": True, "CodeFile": "missing"})
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("script_heap.txt", result.stdout)
+                self.assertEqual(heap.read_bytes(), value)
+                self.assertFalse((self.root / "invoked").exists())
+                self.assertFalse((self.root / "friend.cfg").exists())
+        for value in (b"", b"2", b"\t2\r\n", b"2" + b" " * 255):
+            heap.write_bytes(value)
+            result = self.run_join({"CheckOnly": True, "CodeFile": ""})
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(heap.read_bytes(), value)
+        heap.write_bytes(b"off")
+        result = self.run_join()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.root / "invoked").exists())
+        self.assertFalse((self.root / "friend.cfg").exists())
+        self.assertEqual(self.run_join({"PrepareOnly": True}).returncode, 0)
 
     def test_check_only_is_non_mutating(self):
         result = self.run_join({"CheckOnly": True})

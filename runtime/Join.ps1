@@ -153,6 +153,48 @@ if ($IndependentPeds -and -not $PrepareOnly) {
 # The config holds the room code: it is written beside this script and removed when the game ends.
 $config = Join-Path $root 'friend.cfg'
 if (-not $PrepareOnly) {
+    # Match the plugin's game_build() check without loading the title or
+    # invoking the launcher. The native client still verifies the full image.
+    $imageStream = $null
+    $reader = $null
+    try {
+        $imageStream = [IO.File]::OpenRead($exe)
+        $reader = [Reflection.PortableExecutable.PEReader]::new($imageStream)
+        $headers = $reader.PEHeaders
+        $supported = $headers.IsExe -and -not $headers.IsDll -and
+            $headers.CoffHeader.Machine -eq [Reflection.PortableExecutable.Machine]::Amd64 -and
+            $headers.PEHeader.Magic -eq [Reflection.PortableExecutable.PEMagic]::PE32Plus -and
+            $headers.CoffHeader.TimeDateStamp -eq 1794606036
+    } catch {
+        throw 'Cannot read the title build. Check the title executable and its permissions.'
+    } finally {
+        if ($reader) { $reader.Dispose() }
+        if ($imageStream) { $imageStream.Dispose() }
+    }
+    if (-not $supported) {
+        throw 'Unsupported title build. The multiplayer plugin requires the matching x64 title and native table.'
+    }
+
+    # The plugin samples this override once at startup. Missing or zero
+    # bytes use the default. Whitespace-only files are invalid overrides.
+    $heapPath = Join-Path $Game 'shvi\script_heap.txt'
+    $heapStream = $null
+    $heapReader = $null
+    try {
+        $heapStream = [IO.File]::OpenRead($heapPath)
+        $heapReader = [IO.BinaryReader]::new($heapStream)
+        $heapBytes = $heapReader.ReadBytes(257)
+        $heapValue = [Text.Encoding]::ASCII.GetString($heapBytes).Trim([char[]]" `t`r`n")
+        if ($heapBytes.Length -gt 256 -or ($heapBytes.Length -and
+            -not [string]::Equals($heapValue, '2', [StringComparison]::Ordinal))) {
+            throw 'Invalid script_heap.txt. The plugin accepts an empty file or the value 2 within 256 bytes.'
+        }
+    } catch [IO.FileNotFoundException] {
+        # No override is the normal configuration.
+    } finally {
+        if ($heapReader) { $heapReader.Dispose() }
+        if ($heapStream) { $heapStream.Dispose() }
+    }
     if (Test-Path -LiteralPath $config) { throw 'friend.cfg already exists. Move it aside before joining.' }
     foreach ($path in $switch, $meetFile) {
         $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
