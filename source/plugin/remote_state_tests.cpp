@@ -185,10 +185,47 @@ void lifetimes() {
     CHECK(!track.sample(7200));
 }
 
+void paired_confirmation() {
+    for (const auto role : {1u, 2u}) {
+        const auto bit = role == 1 ? (1u << 30) : (1u << 31);
+        Track track;
+        auto ordinary = pose(3000, 90, 120);
+        ordinary.pose.flags = (role << 24) | (3u << 8);
+        track.accept(ordinary, 3000);
+        auto ack = ordinary;
+        ack.pose.flags |= bit;
+        for (int i = 0; i < 8; ++i) {
+            auto changed = ack;
+            if (i == 0) ++changed.received_ms;
+            if (i == 1) ++changed.pose.sender_ms;
+            if (i == 2) changed.pose.heading = 1.25f;
+            if (i == 3) changed.pose.vel[0] += 1;
+            if (i == 4) changed.pose.pos[1] += 1;
+            if (i == 5) changed.pose.flags += 256;
+            if (i == 6) changed.pose.flags |= 3u << 30;
+            if (i == 7) changed.pose.flags = ordinary.pose.flags | ((3u << 30) ^ bit);
+            track.accept(changed, 3002);
+            CHECK(track.latest()->pose.flags == ordinary.pose.flags);
+        }
+        track.accept(ack, 3005);
+        CHECK(track.latest()->pose.flags == ack.pose.flags);
+        CHECK(track.latest()->received_ms == 3000 && track.latest()->seq == 90);
+        track.accept(ordinary, 3020);
+        CHECK(track.latest()->pose.flags == ack.pose.flags);
+        CHECK(!track.sample(3000 + kTimeoutMs));
+        Track stale;
+        stale.accept(ordinary, 3000);
+        stale.accept(ack, 3250);
+        CHECK(stale.latest()->pose.flags == ordinary.pose.flags);
+    }
+}
+
 void settings() {
     CHECK(parse_mode(" on\r\n") == Mode::Wrapper);
     CHECK(parse_mode("on ride\n") == Mode::Ride);
     CHECK(parse_mode("on ride extra") == Mode::Off);
+    CHECK(parse_mode("on follow") == Mode::Follow);
+    CHECK(parse_mode("on follow extra") == Mode::Off);
     CHECK(parse_mode("") == Mode::Off && parse_mode("off") == Mode::Off && parse_mode("only") == Mode::Off);
     const auto list = parse_models("# one\r\n 0x6B13B6B43F959856 # comment\n0x1000000000000000\n");
     CHECK(list && list->size == 2 && list->keys[0] == 0x6B13B6B43F959856ULL);
@@ -206,6 +243,7 @@ int main() {
     interpolation();
     locomotion();
     lifetimes();
+    paired_confirmation();
     settings();
-    std::cout << "5 groups passed: mailbox, interpolation, locomotion, lifetimes, settings\n";
+    std::cout << "6 groups passed: mailbox, interpolation, locomotion, lifetimes, paired confirmation, settings\n";
 }

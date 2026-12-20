@@ -25,6 +25,8 @@ param(
     [switch]$SharedCar,
     # Experimental driver view. Only the plugin's own passenger can board.
     [switch]$RenderPassenger,
+    # Opt into low-speed control of a two-seater while riding as passenger.
+    [switch]$FollowDriver,
     # Extra layer switches, for example @{ VICTORY_TEXTURE_ROOM_PERCENT = '60' }.
     [hashtable]$More = @{}
 )
@@ -39,6 +41,9 @@ function Assert-ConfigValue([string]$Value, [string]$Label) {
     }
 }
 Assert-ConfigValue $Name 'player name'
+if ($FollowDriver -and (-not $RenderPassenger -or ($PSBoundParameters.ContainsKey('Meet') -and $Meet))) {
+    throw 'FollowDriver requires -RenderPassenger and cannot use an automatic meeting point.'
+}
 if ($RenderPassenger -and (-not $SharedCar -or -not $IndependentPeds)) {
     throw 'RenderPassenger requires both -SharedCar and -IndependentPeds.'
 }
@@ -132,7 +137,7 @@ if ($IndependentPeds -and -not $PrepareOnly) {
         }
     }
     if (-not $keys.Count) { throw 'The remote_models.txt allowlist is empty.' }
-    $pluginMode = if ($RenderPassenger) { 'on ride' } else { 'on' }
+    $pluginMode = if ($FollowDriver) { 'on follow' } elseif ($RenderPassenger) { 'on ride' } else { 'on' }
     $ghost = 'ghost = off'
 }
 

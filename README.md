@@ -132,5 +132,30 @@ seat. A handoff, lost authority or disconnect retires the replica. Remote
 drivers are hidden in this mode. It does not move the local player into a
 seat or create a vehicle for the other PC.
 
-The Windows tests replay two network clients through a mock game interface.
-In-game placement, passenger-side driving and animation still need testing.
+### Passenger-side driver test
+
+Adding `-FollowDriver` to the front passenger options allows the plugin to
+steer and move an existing car on the passenger's PC. Leave it off for
+ordinary tests. It rejects an automatic meeting point. Run `-CheckOnly`
+first on each isolated, authorized installation.
+
+Use an empty, level test area. Place matching driveable two-seaters at rest
+in the same position and direction on both PCs. Avoid mission vehicles.
+One player takes the wheel, the other sits in the front passenger seat on
+their own PC. Request the matching relay seats as described above. The
+plugin never creates the car or moves a local player between seats. For a
+handoff, stop first and coordinate both the relay switch and the physical
+seat change.
+
+Check `remote_status.txt` for `remote_driver=1` on the passenger's PC.
+`follow_updates` counts control commands after the game interface confirms
+the replica in the driver's seat. The controller only follows forward at up
+to 6 m/s. It has no obstacle avoidance. A stalled driver clock, a long frame
+or a rejected target stops control. The plugin only issues a stop while
+the same replica and local passenger still occupy the same eligible vehicle.
+If the car leaves the ground, it waits for wheel contact and rechecks both
+seats before stopping.
+
+Windows tests replay two native network clients through a mock game
+interface. In-game placement, motion, seat changes and animation still
+need verification.

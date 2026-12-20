@@ -9,11 +9,11 @@ index 4bfa458..c498c9d 100644
 + "g6mp-relay",
   "windows-sys",
  ]
- 
+
 @@ -209,6 +210,13 @@ dependencies = [
  name = "g6mp-proto"
  version = "0.1.0"
- 
+
 +[[package]]
 +name = "g6mp-relay"
 +version = "0.1.0"
@@ -31,7 +31,7 @@ index 7e3e503..745d061 100644
 @@ -13,6 +13,9 @@ crate-type = ["rlib"]
  [dependencies]
  g6mp-proto = { path = "../g6mp-proto" }
- 
+
 +[dev-dependencies]
 +g6mp-relay = { path = "../g6mp-relay" }
 +
@@ -49,14 +49,14 @@ index 8458152..692246b 100644
 +//! shared_car = off               # on enables private relay seat commands, no game vehicle control
  //! chains = 9e2d030:c90:200, 9e2d070:a0:200   # image RVA : offsets…, hex (each but the last is dereferenced)
  //! ```
- 
+
 @@ -47,6 +48,7 @@ pub struct Config {
      /// Turn the ghost NPC to the other player's heading (rotation rows of its matrix).
      pub ghost_turn: bool,
      pub remote_peds: bool,
 +    pub shared_car: bool,
  }
- 
+
  impl Config {
 @@ -76,6 +78,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
          ghost: false,
@@ -90,16 +90,56 @@ index 8458152..692246b 100644
          assert!(parse("relay=a:1\nsecret=x\nghost=on").unwrap().uses_npc_ghost());
          let c = parse("relay=a:1\nsecret=x\nghost=on\nremote_peds=on").unwrap();
          assert!(c.remote_peds && c.uses_npc_ghost());
+diff --git a/crates/g6mp-client/src/mailbox.rs b/crates/g6mp-client/src/mailbox.rs
+index 9a3b323..0ec4905 100644
+--- a/crates/g6mp-client/src/mailbox.rs
++++ b/crates/g6mp-client/src/mailbox.rs
+@@ -133,6 +133,32 @@ impl Peers {
+         true
+     }
+
++    /// Add client-local pair confirmation to an already accepted exact sample.
++    /// This never renews freshness, changes generation or resurrects a departure.
++    pub(crate) fn confirm(&mut self, peer: u32, state: PlayerState, now: u64) -> bool {
++        const LOCAL: u32 = (1u32 << 31) | (1u32 << 30);
++        let Some(slot) = self
++            .slots
++            .iter_mut()
++            .find(|s| s.peer == peer && s.kind == Kind::Pose)
++        else {
++            return false;
++        };
++        let mut expected = slot.state;
++        expected.flags &= !LOCAL;
++        let mut supplied = state;
++        supplied.flags &= !LOCAL;
++        if now.saturating_sub(slot.received_ms) >= 250
++            || supplied != expected
++            || state.flags & LOCAL == 0
++        {
++            return false;
++        }
++        let previous = slot.state.flags;
++        slot.state.flags |= state.flags & LOCAL;
++        slot.state.flags != previous
++    }
++
+     fn vacancy(&self, peer: u32) -> Option<usize> {
+         self.slots
+             .iter()
 diff --git a/crates/g6mp-client/src/mailbox/windows.rs b/crates/g6mp-client/src/mailbox/windows.rs
-index 97bea64..2970199 100644
+index 97bea64..9389ae3 100644
 --- a/crates/g6mp-client/src/mailbox/windows.rs
 +++ b/crates/g6mp-client/src/mailbox/windows.rs
-@@ -115,6 +115,28 @@ pub struct Publisher {
+@@ -115,6 +115,41 @@ pub struct Publisher {
  }
- 
+
  impl Publisher {
 +    #[cfg(test)]
-+    pub(crate) fn published_pose(&self, capture: impl FnOnce(&[u8])) -> Option<(u32, u64, u32, [f32; 3])> {
++    pub(crate) fn published_pose(
++        &self,
++        capture: impl FnOnce(&[u8]),
++    ) -> Option<(u32, u64, u32, [f32; 3])> {
 +        use windows_sys::Win32::System::Memory::{FILE_MAP_READ, OpenFileMappingW};
 +        // The sole writer is the current network thread. Read the actual
 +        // published bytes, not the in-memory peers waiting to be flushed.
@@ -113,16 +153,43 @@ index 97bea64..2970199 100644
 +        assert_eq!(&bytes[..4], b"VWRM");
 +        capture(&bytes);
 +        let read = |s: &[u8]| u32::from_le_bytes(s.try_into().unwrap());
-+        let mut live = bytes[super::HEADER..].chunks_exact(super::RECORD).filter(|s| read(&s[..4]) == 1);
++        let mut live = bytes[super::HEADER..]
++            .chunks_exact(super::RECORD)
++            .filter(|s| read(&s[..4]) == 1);
 +        let pose = live.next()?;
-+        assert!(live.next().is_none(), "one remote player occupied two slots");
-+        let pos = std::array::from_fn(|i| f32::from_bits(read(&pose[32+4*i..36+4*i])));
-+        Some((read(&pose[4..8]), u64::from_le_bytes(pose[8..16].try_into().unwrap()), read(&pose[24..28]), pos))
++        assert!(
++            live.next().is_none(),
++            "one remote player occupied two slots"
++        );
++        let pos = std::array::from_fn(|i| f32::from_bits(read(&pose[32 + 4 * i..36 + 4 * i])));
++        Some((
++            read(&pose[4..8]),
++            u64::from_le_bytes(pose[8..16].try_into().unwrap()),
++            read(&pose[24..28]),
++            pos,
++        ))
 +    }
 +
      pub fn new() -> io::Result<Self> {
          Ok(Self {
              mapping: Mapping::new()?,
+@@ -123,8 +158,14 @@ impl Publisher {
+         })
+     }
+
+-    pub fn state(&mut self, peer: u32, state: PlayerState) {
+-        self.dirty |= self.peers.state(peer, state, tick_ms());
++    pub fn state(&mut self, peer: u32, state: PlayerState) -> bool {
++        let accepted = self.peers.state(peer, state, tick_ms());
++        self.dirty |= accepted;
++        accepted
++    }
++
++    pub(crate) fn confirm(&mut self, peer: u32, state: PlayerState) {
++        self.dirty |= self.peers.confirm(peer, state, tick_ms());
+     }
+
+     pub fn left(&mut self, peer: u32) {
 diff --git a/crates/g6mp-client/src/position.rs b/crates/g6mp-client/src/position.rs
 index 87f9c56..b1205c5 100644
 --- a/crates/g6mp-client/src/position.rs
@@ -139,7 +206,7 @@ index 87f9c56..b1205c5 100644
 @@ -82,6 +82,16 @@ pub fn circle(t: f32) -> [f32; 3] {
  mod tests {
      use super::*;
- 
+
 +    #[test]
 +    fn vertical_respawn_does_not_poison_the_next_pose() {
 +        let mut motion = Motion::default();
@@ -154,7 +221,7 @@ index 87f9c56..b1205c5 100644
      fn consensus_needs_a_quorum_and_ignores_junk() {
          let p = [-2755.5, -2915.6, 12.9];
 diff --git a/crates/g6mp-client/src/win.rs b/crates/g6mp-client/src/win.rs
-index 7b676d7..694fbbf 100644
+index 7b676d7..a1bda3c 100644
 --- a/crates/g6mp-client/src/win.rs
 +++ b/crates/g6mp-client/src/win.rs
 @@ -4,12 +4,12 @@
@@ -166,16 +233,16 @@ index 7b676d7..694fbbf 100644
  use std::path::{Path, PathBuf};
  use std::sync::OnceLock;
  use std::time::{Duration, Instant};
- 
+
 -use g6mp_proto::{MAX_DATAGRAM, Message, Packet, PlayerState, Recv, recv_one, secret_from};
 +use g6mp_proto::{MAX_DATAGRAM, Message, Packet, PlayerState, Recv, RefuseReason, recv_one, secret_from};
  use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
  use windows_sys::Win32::System::Threading::GetCurrentProcess;
- 
+
 @@ -18,6 +18,8 @@ use crate::config::{self, Config, Mode};
  use crate::mailbox::windows::Publisher;
  use crate::position::{Motion, acceptable_remote, circle, consensus};
- 
+
 +mod seats;
 +
  /// The live Xbox 1.0.2.1 executable's BLAKE3, before the loader applies patches.
@@ -218,9 +285,12 @@ index 7b676d7..694fbbf 100644
 +        log(&format!("network interrupted: {e}; retry in {}s", backoff.as_secs()));
 +        std::thread::sleep(backoff);
 +        backoff = (backoff * 2).min(Duration::from_secs(8));
-+    }
-+}
-+
+     }
+ }
+
+-fn network(cfg: &Config, image: Option<u64>) -> std::io::Result<()> {
+-    let socket = UdpSocket::bind("0.0.0.0:0")?;
+-    socket.connect(&cfg.relay)?;
 +const KEEPALIVE: Duration = Duration::from_secs(2);
 +const SILENCE: Duration = Duration::from_secs(6);
 +
@@ -231,12 +301,9 @@ index 7b676d7..694fbbf 100644
 +    }
 +    if let Ok(mut target) = crate::ghost::TARGET.lock() {
 +        *target = None;
-     }
- }
- 
--fn network(cfg: &Config, image: Option<u64>) -> std::io::Result<()> {
--    let socket = UdpSocket::bind("0.0.0.0:0")?;
--    socket.connect(&cfg.relay)?;
++    }
++}
++
 +fn network(
 +    cfg: &Config,
 +    image: Option<u64>,
@@ -260,7 +327,7 @@ index 7b676d7..694fbbf 100644
      )
      .encode();
 +    let hello = g6mp_proto::with_start(hello, started);
- 
+
      let start = Instant::now();
      let (mut id, mut seq) = (0u32, 0u32);
 @@ -217,39 +272,35 @@ fn network(cfg: &Config, image: Option<u64>) -> std::io::Result<()> {
@@ -337,7 +404,7 @@ index 7b676d7..694fbbf 100644
                  }
                  None => unknown += 1,
              }
-@@ -353,31 +403,46 @@ fn network(cfg: &Config, image: Option<u64>) -> std::io::Result<()> {
+@@ -353,31 +403,47 @@ fn network(cfg: &Config, image: Option<u64>) -> std::io::Result<()> {
              }
          }
          match recv_one(&socket, &mut buf) {
@@ -390,25 +457,34 @@ index 7b676d7..694fbbf 100644
 -                Ok((who, Message::Bye)) if id != 0 && who != id => {
 -                    if let Some(publisher) = &mut publisher {
 +                Ok((who, Message::Bye)) if id != 0 && who != 0 && who != id => {
++                    seats.forget(who);
 +                    if let Some(publisher) = publisher.as_mut() {
                          publisher.left(who);
                      }
                      if remote.left(who)
-@@ -387,15 +452,17 @@ fn network(cfg: &Config, image: Option<u64>) -> std::io::Result<()> {
+@@ -387,15 +453,25 @@ fn network(cfg: &Config, image: Option<u64>) -> std::io::Result<()> {
                      }
                      log(&format!("- {who}"));
                  }
 -                Ok((who, Message::State(s))) => {
 +                Ok((who, Message::State(s))) if id != 0 && who == id && cfg.shared_car => {
-+                    seats.observe(s);
++                    if seats.observe(s)
++                        && let Some(publisher) = publisher.as_mut()
++                    {
++                        for (peer, state) in seats.confirmations(Instant::now()).into_iter().flatten() {
++                            publisher.confirm(peer, state);
++                        }
++                    }
 +                }
 +                Ok((who, Message::State(s))) if id != 0 && who != 0 && who != id => {
                      heard += 1;
 -                    if id != 0 && who != id && let Some(publisher) = &mut publisher {
 -                        publisher.state(who, s);
 +                    if let Some(publisher) = publisher.as_mut() {
-+                        let local = seats.publisher_state(cfg.shared_car, s, Instant::now());
-+                        publisher.state(who, local);
++                        let local = seats.publisher_state(cfg.shared_car, who, s, Instant::now());
++                        if publisher.state(who, local) && cfg.shared_car {
++                            seats.remember(who, s, Instant::now());
++                        }
                      }
                      // Only states the game can take reach the ghost (see acceptable_remote).
 -                    if id != 0
@@ -418,7 +494,7 @@ index 7b676d7..694fbbf 100644
                          && acceptable_remote(s.pos, s.vel, s.heading)
                          && remote.accept(who, s.seq)
                          && let Ok(mut t) = crate::ghost::TARGET.lock()
-@@ -436,3 +503,6 @@ mod tests {
+@@ -436,3 +512,6 @@ mod tests {
          assert!(peer.accept(2, 1));
      }
  }
@@ -427,10 +503,10 @@ index 7b676d7..694fbbf 100644
 +mod loopback;
 diff --git a/crates/g6mp-client/src/win/loopback.rs b/crates/g6mp-client/src/win/loopback.rs
 new file mode 100644
-index 0000000..91340c5
+index 0000000..696cebd
 --- /dev/null
 +++ b/crates/g6mp-client/src/win/loopback.rs
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,218 @@
 +//! Two independent Windows workers with synthetic input. No game is loaded.
 +use super::*;
 +use g6mp_proto::ride::{DRIVER, PASSENGER};
@@ -470,6 +546,8 @@ index 0000000..91340c5
 +    let mut swapped = false;
 +    let mut reset = false;
 +    let mut paired_at = None;
++    let mut marker_ticks = [0u32; 2];
++    let mut marker_revisions = [None; 2];
 +    network(
 +        &cfg,
 +        None,
@@ -484,7 +562,9 @@ index 0000000..91340c5
 +                    assert_eq!(role, if drive { DRIVER } else { PASSENGER });
 +                    assigned = true;
 +                    let paired = *paired_at.get_or_insert(now);
-+                    if drive && now.duration_since(paired) >= Duration::from_millis(250) {
++                    // Give each passenger several metres of movement before
++                    // handoff and outage, including low-speed steering.
++                    if drive && now.duration_since(paired) >= Duration::from_secs(3) {
 +                        seats.input("2 switch", now);
 +                    }
 +                }
@@ -498,6 +578,23 @@ index 0000000..91340c5
 +            let sample = publisher
 +                .expect("missing native mailbox")
 +                .published_pose(|bytes| {
++                    for record in bytes[16..].chunks_exact(64) {
++                        let read = |s: &[u8]| u32::from_le_bytes(s.try_into().unwrap());
++                        if read(&record[..4]) != 1 {
++                            continue;
++                        }
++                        let flags = read(&record[28..32]);
++                        let revision = read(&record[24..28]);
++                        for (i, marker) in [seats::CONFIRMED_PASSENGER, seats::CONFIRMED_DRIVER]
++                            .into_iter()
++                            .enumerate()
++                        {
++                            if flags & marker != 0 && marker_revisions[i] != Some(revision) {
++                                marker_ticks[i] += 1;
++                                marker_revisions[i] = Some(revision);
++                            }
++                        }
++                    }
 +                    if let Some(file) = &mut replay
 +                        && bytes != captured
 +                    {
@@ -521,7 +618,7 @@ index 0000000..91340c5
 +                cleared = true;
 +            }
 +            // Keep both workers present long enough for the other to sample.
-+            start.elapsed() < Duration::from_secs(12)
++            start.elapsed() < Duration::from_secs(19)
 +        },
 +    )
 +    .unwrap();
@@ -531,6 +628,10 @@ index 0000000..91340c5
 +        "seat role or session reset lost"
 +    );
 +    assert_eq!(moved, [true, true], "both sessions must show movement");
++    assert!(
++        marker_ticks.iter().all(|&n| n >= 20),
++        "both local perspectives need several confirmed revisions: {marker_ticks:?}"
++    );
 +}
 +
 +struct Workers(Vec<Child>);
@@ -572,7 +673,7 @@ index 0000000..91340c5
 +    let mut busy = true;
 +    let mut departures = 0;
 +    let mut buf = [0; MAX_DATAGRAM];
-+    while start.elapsed() < Duration::from_secs(16) {
++    while start.elapsed() < Duration::from_secs(23) {
 +        if workers
 +            .0
 +            .iter_mut()
@@ -597,9 +698,9 @@ index 0000000..91340c5
 +        }
 +        if let Some(connected) = first_pair {
 +            let elapsed = now.duration_since(connected);
-+            if elapsed >= Duration::from_millis(900) && !restarted {
++            if elapsed >= Duration::from_secs(7) && !restarted {
 +                // Lose a full round of heartbeats and erase the relay state.
-+                if elapsed < Duration::from_millis(7400) {
++                if elapsed < Duration::from_millis(13500) {
 +                    continue;
 +                }
 +                relay = Relay::new(secret_from(ROOM), 2).with_shared_car();
@@ -626,10 +727,10 @@ index 0000000..91340c5
 +}
 diff --git a/crates/g6mp-client/src/win/seats.rs b/crates/g6mp-client/src/win/seats.rs
 new file mode 100644
-index 0000000..528a252
+index 0000000..b181a18
 --- /dev/null
 +++ b/crates/g6mp-client/src/win/seats.rs
-@@ -0,0 +1,298 @@
+@@ -0,0 +1,654 @@
 +//! Opt-in private room controls. Role changes only come from a newer self
 +//! echo. The operator file is an input for native testing, never a save.
 +use super::{Duration, Instant, Path, PlayerState, acceptable_remote, log};
@@ -637,10 +738,20 @@ index 0000000..528a252
 +
 +/// Local mailbox confirmation only. Never trusted from a network packet.
 +pub(super) const CONFIRMED_PASSENGER: u32 = 1u32 << 31;
++pub(super) const CONFIRMED_DRIVER: u32 = 1u32 << 30;
 +
 +pub(super) fn network_state(mut state: PlayerState) -> PlayerState {
-+    state.flags &= !CONFIRMED_PASSENGER;
++    state.flags &= !(CONFIRMED_PASSENGER | CONFIRMED_DRIVER);
 +    state
++}
++
++#[derive(Clone, Copy)]
++struct DriverProgress {
++    id: u32,
++    epoch: u16,
++    time_ms: u32,
++    progressed_at: Instant,
++    advanced: bool,
 +}
 +
 +#[derive(Default)]
@@ -652,6 +763,9 @@ index 0000000..528a252
 +    seen: Option<u64>,
 +    next_poll: Option<Instant>,
 +    acknowledged: Option<(PlayerState, Instant)>,
++    // Only states already accepted by Publisher's bounded Peers enter here.
++    pending: [Option<(u32, PlayerState, Instant)>; 8],
++    driver_progress: Option<DriverProgress>,
 +}
 +
 +impl Seats {
@@ -660,11 +774,11 @@ index 0000000..528a252
 +        *self = Self::default();
 +    }
 +
-+    pub(super) fn observe(&mut self, state: PlayerState) {
-+        self.observe_at(state, Instant::now());
++    pub(super) fn observe(&mut self, state: PlayerState) -> bool {
++        self.observe_at(state, Instant::now())
 +    }
 +
-+    fn observe_at(&mut self, state: PlayerState, now: Instant) {
++    fn observe_at(&mut self, state: PlayerState, now: Instant) -> bool {
 +        let new_role = state.flags & COMMAND;
 +        if !matches!(new_role, 0 | DRIVER | PASSENGER)
 +            || !acceptable_remote(state.pos, state.vel, state.heading)
@@ -672,9 +786,12 @@ index 0000000..528a252
 +                .last
 +                .is_some_and(|s| state.seq.wrapping_sub(s) as i32 <= 0)
 +        {
-+            return;
++            return false;
 +        }
 +        let new_epoch = epoch(state.flags);
++        if new_epoch != self.epoch || new_role != self.role || new_role != PASSENGER {
++            self.driver_progress = None;
++        }
 +        if self.last.is_none() || new_epoch != self.epoch {
 +            self.command = None;
 +            self.epoch = new_epoch;
@@ -688,34 +805,143 @@ index 0000000..528a252
 +        }
 +        self.last = Some(state.seq);
 +        self.acknowledged = Some((state, now));
++        true
++    }
++
++    pub(super) fn remember(&mut self, id: u32, state: PlayerState, now: Instant) {
++        if !matches!(state.flags & COMMAND, DRIVER | PASSENGER) {
++            self.forget(id);
++            return;
++        }
++        let index = self
++            .pending
++            .iter()
++            .position(|p| p.is_some_and(|p| p.0 == id))
++            .or_else(|| self.pending.iter().position(Option::is_none))
++            .unwrap_or_else(|| {
++                self.pending
++                    .iter()
++                    .enumerate()
++                    .min_by_key(|(_, p)| p.unwrap().2)
++                    .unwrap()
++                    .0
++            });
++        self.pending[index] = Some((id, state, now));
++        if state.flags & COMMAND == DRIVER && self.matches_pair(state, now) {
++            self.record_driver_progress(id, state, now);
++        }
++    }
++
++    pub(super) fn forget(&mut self, id: u32) {
++        if self.driver_progress.is_some_and(|p| p.id == id) {
++            self.driver_progress = None;
++        }
++        for p in &mut self.pending {
++            if p.is_some_and(|p| p.0 == id) {
++                *p = None;
++            }
++        }
++    }
++
++    pub(super) fn confirmations(&mut self, now: Instant) -> [Option<(u32, PlayerState)>; 8] {
++        let pending = self.pending;
++        pending.map(|p| {
++            p.and_then(|(id, state, received)| {
++                if now.saturating_duration_since(received) >= Duration::from_millis(250) {
++                    return None;
++                }
++                if state.flags & COMMAND == DRIVER && self.matches_pair(state, now) {
++                    self.record_driver_progress(id, state, now);
++                }
++                let confirmed = self.publisher_state(true, id, state, now);
++                (confirmed.flags & (CONFIRMED_PASSENGER | CONFIRMED_DRIVER) != 0)
++                    .then_some((id, confirmed))
++            })
++        })
 +    }
 +
 +    pub(super) fn publisher_state(
 +        &self,
 +        enabled: bool,
++        id: u32,
 +        mut state: PlayerState,
 +        now: Instant,
 +    ) -> PlayerState {
-+        // Input was sanitized at decode. Publisher's bounded Peers owns remote
-+        // sequence ordering, departure tombstones and capacity enforcement.
-+        if !enabled {
-+            return state;
-+        }
-+        if let Some((driver, received)) = self.acknowledged
-+            && now.saturating_duration_since(received) < Duration::from_millis(250)
-+            && driver.flags & COMMAND == DRIVER
-+            && state.flags & COMMAND == PASSENGER
-+            && acceptable_remote(state.pos, state.vel, state.heading)
-+            && epoch(driver.flags) == epoch(state.flags)
-+            && driver.seq == state.seq
-+            && driver.time_ms == state.time_ms
-+            && driver.pos == state.pos
-+            && driver.vel == state.vel
-+            && driver.heading == state.heading
-+        {
-+            state.flags |= CONFIRMED_PASSENGER;
++        // Pure candidate calculation. Only Peers-accepted paired samples may
++        // commit driver-clock progression through remember/confirmations.
++        if enabled && self.matches_pair(state, now) {
++            state.flags |= if state.flags & COMMAND == DRIVER {
++                if self.driver_is_progressing(id, state, now) {
++                    CONFIRMED_DRIVER
++                } else {
++                    0
++                }
++            } else {
++                CONFIRMED_PASSENGER
++            };
 +        }
 +        state
++    }
++
++    fn matches_pair(&self, state: PlayerState, now: Instant) -> bool {
++        self.acknowledged.is_some_and(|(own, received)| {
++            now.saturating_duration_since(received) < Duration::from_millis(250)
++                && matches!(
++                    (own.flags & COMMAND, state.flags & COMMAND),
++                    (DRIVER, PASSENGER) | (PASSENGER, DRIVER)
++                )
++                && acceptable_remote(state.pos, state.vel, state.heading)
++                && epoch(own.flags) == epoch(state.flags)
++                && own.seq == state.seq
++                && own.time_ms == state.time_ms
++                && own.pos == state.pos
++                && own.vel == state.vel
++                && own.heading == state.heading
++        })
++    }
++
++    fn driver_is_progressing(&self, id: u32, state: PlayerState, now: Instant) -> bool {
++        self.driver_progress.is_some_and(|progress| {
++            if progress.id != id || progress.epoch != epoch(state.flags) {
++                return false;
++            }
++            let delta = state.time_ms.wrapping_sub(progress.time_ms) as i32;
++            delta > 0
++                || (delta == 0
++                    && progress.advanced
++                    && now.saturating_duration_since(progress.progressed_at)
++                        < Duration::from_millis(250))
++        })
++    }
++
++    fn record_driver_progress(&mut self, id: u32, state: PlayerState, now: Instant) {
++        let epoch = epoch(state.flags);
++        if self
++            .driver_progress
++            .is_none_or(|p| p.id != id || p.epoch != epoch)
++        {
++            // First pair, including a parked handoff, establishes a baseline.
++            self.driver_progress = Some(DriverProgress {
++                id,
++                epoch,
++                time_ms: state.time_ms,
++                progressed_at: now,
++                advanced: false,
++            });
++            return;
++        }
++        let progress = self.driver_progress.as_mut().unwrap();
++        let delta = state.time_ms.wrapping_sub(progress.time_ms) as i32;
++        if delta < 0 && !progress.advanced {
++            // A handoff's parked timestamp may belong to the previous driver's
++            // longer-lived client. Rebase without granting motion authority;
++            // the new driver's clock must subsequently advance from here.
++            progress.time_ms = state.time_ms;
++        } else if delta > 0 {
++            progress.time_ms = state.time_ms;
++            progress.progressed_at = now;
++            progress.advanced = true;
++        }
 +    }
 +
 +    pub(super) fn poll(&mut self, dir: &Path, now: Instant) {
@@ -824,7 +1050,7 @@ index 0000000..528a252
 +        }
 +    }
 +    fn local(seats: &Seats, enabled: bool, state: PlayerState, now: Instant) -> PlayerState {
-+        seats.publisher_state(enabled, network_state(state), now)
++        seats.publisher_state(enabled, 2, network_state(state), now)
 +    }
 +    fn marked(state: PlayerState) -> bool {
 +        state.flags & CONFIRMED_PASSENGER != 0
@@ -927,6 +1153,237 @@ index 0000000..528a252
 +        assert!(marked(recovered));
 +        assert!(peers.state(2, recovered, 4));
 +    }
++
++    #[test]
++    fn either_role_and_receive_order_confirms_only_the_accepted_exact_pair() {
++        let t = Instant::now();
++        for (own, remote, marker) in [
++            (DRIVER, PASSENGER, CONFIRMED_PASSENGER),
++            (PASSENGER, DRIVER, CONFIRMED_DRIVER),
++        ] {
++            for self_first in [false, true] {
++                let mut seats = Seats::default();
++                let mut peers = Peers::default();
++                if remote == DRIVER {
++                    let mut baseline = pose(9, own);
++                    baseline.time_ms = 99;
++                    seats.observe_at(baseline, t);
++                    baseline.flags = stamp(7) | remote;
++                    assert!(peers.state(2, baseline, 99));
++                    seats.remember(2, baseline, t);
++                }
++                if self_first {
++                    seats.observe_at(pose(10, own), t);
++                }
++                let received =
++                    network_state(pose(10, remote | CONFIRMED_DRIVER | CONFIRMED_PASSENGER));
++                let state = seats.publisher_state(true, 2, received, t);
++                assert!(peers.state(2, state, 100));
++                seats.remember(2, received, t);
++                if !self_first {
++                    assert_eq!(state.flags & (CONFIRMED_DRIVER | CONFIRMED_PASSENGER), 0);
++                    assert!(seats.observe_at(pose(10, own), t));
++                    for (id, state) in seats.confirmations(t).into_iter().flatten() {
++                        assert!(peers.confirm(id, state, 101));
++                    }
++                }
++                let bytes = peers.encode();
++                let flags = u32::from_le_bytes(bytes[44..48].try_into().unwrap());
++                assert_eq!(flags & (CONFIRMED_DRIVER | CONFIRMED_PASSENGER), marker);
++                assert!(
++                    seats
++                        .confirmations(t + Duration::from_millis(250))
++                        .iter()
++                        .all(Option::is_none)
++                );
++                seats.reset();
++                assert!(seats.confirmations(t).iter().all(Option::is_none));
++            }
++        }
++    }
++
++    #[test]
++    fn seat_change_reordering_and_tombstones_do_not_upgrade_another_revision() {
++        let t = Instant::now();
++        let mut seats = Seats::default();
++        let mut peers = Peers::default();
++        seats.observe_at(pose(10, DRIVER), t);
++        assert!(peers.state(2, pose(10, PASSENGER), 100));
++        seats.remember(2, pose(10, PASSENGER), t);
++        let mut own = pose(11, PASSENGER);
++        own.flags = stamp(8) | PASSENGER;
++        seats.observe_at(own, t);
++        assert!(seats.confirmations(t).iter().all(Option::is_none));
++        let mut driver = own;
++        driver.flags = stamp(8) | DRIVER;
++        assert!(peers.state(2, driver, 101));
++        seats.remember(2, driver, t);
++        assert!(seats.confirmations(t).iter().all(Option::is_none));
++        own.seq = 12;
++        own.time_ms += 1;
++        seats.observe_at(own, t);
++        driver.seq = own.seq;
++        driver.time_ms = own.time_ms;
++        assert!(peers.state(2, driver, 102));
++        seats.remember(2, driver, t);
++        let confirmed = seats.confirmations(t)[0].unwrap().1;
++        assert_eq!(confirmed.flags & CONFIRMED_DRIVER, CONFIRMED_DRIVER);
++        assert!(peers.confirm(2, confirmed, 102));
++        assert!(!seats.observe_at(pose(10, DRIVER), t));
++        assert!(peers.left(2, 103));
++        assert!(!peers.confirm(2, confirmed, 104));
++        seats.forget(2);
++        assert!(seats.confirmations(t).iter().all(Option::is_none));
++        peers.reset(105);
++        assert!(!peers.confirm(2, confirmed, 106));
++    }
++
++    #[test]
++    fn confirmation_upgrade_changes_only_marker_and_never_renews_freshness() {
++        let mut peers = Peers::default();
++        let original = pose(10, DRIVER);
++        assert!(peers.state(2, original, 100));
++        let before = peers.encode();
++        let mut confirmed = original;
++        confirmed.flags |= CONFIRMED_DRIVER;
++        let mut wrong = confirmed;
++        wrong.pos[0] += 1.;
++        assert!(!peers.confirm(2, wrong, 101));
++        assert!(!peers.confirm(2, confirmed, 350));
++        assert!(peers.confirm(2, confirmed, 349));
++        let mut expected = before;
++        expected[44..48].copy_from_slice(&confirmed.flags.to_le_bytes());
++        assert_eq!(peers.encode(), expected);
++        assert!(peers.expire(3100));
++        assert!(!peers.confirm(2, confirmed, 3100));
++        assert_eq!(network_state(confirmed).flags, original.flags);
++    }
++
++    fn accepted_driver_pair(
++        seats: &mut Seats,
++        peers: &mut Peers,
++        seq: u32,
++        sender_ms: u32,
++        elapsed: u64,
++        t: Instant,
++    ) -> u32 {
++        let now = t + Duration::from_millis(elapsed);
++        let mut own = pose(seq, PASSENGER);
++        own.time_ms = sender_ms;
++        assert!(seats.observe_at(own, now));
++        let mut driver = own;
++        driver.flags = stamp(7) | DRIVER;
++        let candidate = seats.publisher_state(true, 2, driver, now);
++        assert!(peers.state(2, candidate, elapsed));
++        seats.remember(2, driver, now);
++        for (id, state) in seats.confirmations(now).into_iter().flatten() {
++            peers.confirm(id, state, elapsed);
++        }
++        u32::from_le_bytes(peers.encode()[44..48].try_into().unwrap())
++    }
++
++    #[test]
++    fn fresh_relay_revisions_cannot_renew_a_cached_driver_clock() {
++        let t = Instant::now();
++        let mut seats = Seats::default();
++        let mut peers = Peers::default();
++        assert_eq!(
++            accepted_driver_pair(&mut seats, &mut peers, 1, 100, 0, t) & CONFIRMED_DRIVER,
++            0
++        );
++        assert_ne!(
++            accepted_driver_pair(&mut seats, &mut peers, 2, 150, 50, t) & CONFIRMED_DRIVER,
++            0
++        );
++        for (seq, elapsed) in [(3, 100), (4, 150), (5, 200), (6, 299)] {
++            assert_ne!(
++                accepted_driver_pair(&mut seats, &mut peers, seq, 150, elapsed, t)
++                    & CONFIRMED_DRIVER,
++                0
++            );
++        }
++        assert_eq!(
++            accepted_driver_pair(&mut seats, &mut peers, 7, 150, 300, t) & CONFIRMED_DRIVER,
++            0
++        );
++        assert_eq!(
++            accepted_driver_pair(&mut seats, &mut peers, 8, 149, 350, t) & CONFIRMED_DRIVER,
++            0
++        );
++        assert_ne!(
++            accepted_driver_pair(&mut seats, &mut peers, 9, 200, 400, t) & CONFIRMED_DRIVER,
++            0
++        );
++        seats.forget(2);
++        assert_eq!(
++            accepted_driver_pair(&mut seats, &mut peers, 10, 250, 450, t) & CONFIRMED_DRIVER,
++            0
++        );
++        seats.reset();
++        peers.reset(451);
++        assert_eq!(
++            accepted_driver_pair(&mut seats, &mut peers, 11, 300, 500, t) & CONFIRMED_DRIVER,
++            0
++        );
++    }
++
++    #[test]
++    fn accepted_driver_clock_progression_wraps_and_rejects_older_time() {
++        let t = Instant::now();
++        let mut seats = Seats::default();
++        let mut peers = Peers::default();
++        assert_eq!(
++            accepted_driver_pair(&mut seats, &mut peers, 1, u32::MAX - 1, 0, t) & CONFIRMED_DRIVER,
++            0
++        );
++        assert_ne!(
++            accepted_driver_pair(&mut seats, &mut peers, 2, 0, 50, t) & CONFIRMED_DRIVER,
++            0
++        );
++        assert_eq!(
++            accepted_driver_pair(&mut seats, &mut peers, 3, u32::MAX, 100, t) & CONFIRMED_DRIVER,
++            0
++        );
++        assert_eq!(
++            accepted_driver_pair(&mut seats, &mut peers, 4, 0, 300, t) & CONFIRMED_DRIVER,
++            0
++        );
++        assert_ne!(
++            accepted_driver_pair(&mut seats, &mut peers, 5, 1, 350, t) & CONFIRMED_DRIVER,
++            0
++        );
++    }
++
++    #[test]
++    fn a_new_driver_with_lower_uptime_rebases_without_motion_authority() {
++        let t = Instant::now();
++        let mut seats = Seats::default();
++        let mut peers = Peers::default();
++        assert_eq!(
++            accepted_driver_pair(&mut seats, &mut peers, 1, 100_000, 0, t) & CONFIRMED_DRIVER,
++            0
++        );
++        assert_eq!(
++            accepted_driver_pair(&mut seats, &mut peers, 2, 20, 50, t) & CONFIRMED_DRIVER,
++            0
++        );
++        assert_eq!(
++            accepted_driver_pair(&mut seats, &mut peers, 3, 20, 100, t) & CONFIRMED_DRIVER,
++            0
++        );
++        assert_ne!(
++            accepted_driver_pair(&mut seats, &mut peers, 4, 70, 150, t) & CONFIRMED_DRIVER,
++            0
++        );
++        assert_eq!(
++            accepted_driver_pair(&mut seats, &mut peers, 5, 19, 200, t) & CONFIRMED_DRIVER,
++            0
++        );
++        assert_eq!(
++            accepted_driver_pair(&mut seats, &mut peers, 6, 70, 400, t) & CONFIRMED_DRIVER,
++            0
++        );
++    }
 +}
 diff --git a/crates/g6mp-proto/src/lib.rs b/crates/g6mp-proto/src/lib.rs
 index 3f9337d..052b11d 100644
@@ -941,13 +1398,13 @@ index 3f9337d..052b11d 100644
 -//! (this is for a private group).
 +//! Private groups only. The relay checks sample bounds and optionally
 +//! maintains a car pose and two seat assignments. It is not anti-cheat.
- 
+
  pub const MAGIC: [u8; 4] = *b"G6MP";
  pub const VERSION: u8 = 1;
 @@ -24,6 +23,42 @@ pub const HEADER_LEN: usize = 12;
  pub const MAX_DATAGRAM: usize = 512;
  pub const NAME_LEN: usize = 32;
- 
+
 +/// Optional Hello/Welcome suffix ignored by legacy v1 decoders. The relay
 +/// only compares start times within one address. No clock sync is needed.
 +pub fn with_start(mut bytes: Vec<u8>, start: u64) -> Vec<u8> {
@@ -995,11 +1452,11 @@ index 3f9337d..052b11d 100644
 +    /// Game-specific bits, including optional [`ride`] requests or assignments.
      pub flags: u32,
  }
- 
+
 @@ -306,6 +341,19 @@ mod tests {
          assert_eq!(Packet::decode(&p.encode()).unwrap(), p);
      }
- 
+
 +    #[test]
 +    fn optional_start_is_backward_compatible_and_strict() {
 +        for message in [Message::Hello { secret: 42, name: "a".into() }, Message::Welcome { id: 7 }] {

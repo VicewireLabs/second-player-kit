@@ -12,6 +12,10 @@ inline constexpr std::size_t kSlots = 8;
 inline constexpr std::size_t kHeaderBytes = 16;
 inline constexpr std::size_t kRecordBytes = 64;
 inline constexpr std::uint64_t kTimeoutMs = 3000;
+inline constexpr std::uint64_t kPairFreshMs = 250;
+// Set by the local network worker only after matching both relay echoes.
+inline constexpr std::uint32_t kPairedDriver = 1u << 30;
+inline constexpr std::uint32_t kPairedPassenger = 1u << 31;
 inline constexpr std::size_t kModelFileBytes = 4096;
 
 using Bytes = std::array<std::uint8_t, kHeaderBytes + kSlots * kRecordBytes>;
@@ -69,7 +73,7 @@ private:
 };
 
 std::string_view trim(std::string_view text);
-enum class Mode { Off, Wrapper, Ambient, Lead, LeadFree, Ghost, GhostLead, Ride };
+enum class Mode { Off, Wrapper, Ambient, Lead, LeadFree, Ghost, GhostLead, Ride, Follow };
 Mode parse_mode(std::string_view text);
 
 // Candidate mailbox extension. Only the local equipped key is sampled today.

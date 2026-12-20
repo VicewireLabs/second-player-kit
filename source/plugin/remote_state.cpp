@@ -146,7 +146,20 @@ void Track::accept(const Record& r, std::uint64_t now) {
         return;
     }
     if (count_) {
-        const auto& last = samples_[count_ - 1];
+        auto& last = samples_[count_ - 1];
+        if (r.seq == last.seq) {
+            // The driver's datagram may precede our own confirmation. Accept
+            // only the local marker on an otherwise identical mailbox record.
+            const auto& p = r.pose;
+            const auto bit = seat(p) == 1 ? kPairedDriver : seat(p) == 2 ? kPairedPassenger : 0u;
+            if (bit && !(last.pose.flags & (kPairedDriver | kPairedPassenger))
+                && p.flags == (last.pose.flags | bit) && p.sender_ms == last.pose.sender_ms
+                && r.received_ms == last.received_ms && now - r.received_ms < kPairFreshMs
+                && p.pos == last.pose.pos && p.vel == last.pose.vel && p.heading == last.pose.heading) {
+                last.pose.flags |= bit;
+            }
+            return;
+        }
         if (!newer(r.seq, last.seq) || r.received_ms < last.received_ms) return;
         const auto role = seat(r.pose);
         // Assigned driver/passenger roles identify shared-car samples. Their
@@ -196,6 +209,7 @@ Mode parse_mode(std::string_view text) {
     const auto setting = trim(text);
     if (setting == "on") return Mode::Wrapper;
     if (setting == "on ride") return Mode::Ride;
+    if (setting == "on follow") return Mode::Follow;
     if (setting == "on ambient") return Mode::Ambient;
     if (setting == "on lead") return Mode::Lead;
     if (setting == "on lead free") return Mode::LeadFree;

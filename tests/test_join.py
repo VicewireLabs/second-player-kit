@@ -33,7 +33,7 @@ if ($PrepareOnly) {
     $independent = Test-Path "$base/independent"
     $expected = if ($independent) { 'on' } else { 'on ghost' }
     if (Test-Path "$base/expect-passenger") {
-        $expected = 'on ride'
+        $expected = if (Test-Path "$base/expect-follow") { 'on follow' } else { 'on ride' }
         if (Test-Path "$base/game/shvi/remote_meet.txt") { throw 'Unexpected rendezvous' }
     }
     $setting = if ($independent) { 'ghost = off' } else { 'ghost = on' }
@@ -156,6 +156,33 @@ try { & "$PSScriptRoot/Join.ps1" @options } catch { Write-Output $_.Exception.Me
             self.assertEqual(mode.read_bytes(), b"off\r\n")
             self.assertEqual(meet.read_bytes(), b"42 24 12")
             self.assertFalse((self.root / "friend.cfg").exists())
+
+    def test_follow_driver_requires_explicit_paired_mode_and_no_meeting_point(self):
+        flags = {"SharedCar": True, "IndependentPeds": True, "FollowDriver": True}
+        for options in (flags, dict(flags, RenderPassenger=True, Meet="1 2 3")):
+            result = self.run_join(options)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("FollowDriver requires", result.stdout)
+        flags["RenderPassenger"] = True
+        (self.root / "shared-car.sha256").write_text(
+            "a" * 64 + " *victory.exe\n" + "b" * 64 + " *vicewire_remote.asi\n"
+            + "d" * 64 + " *Join.ps1\n")
+        (self.game / "shvi/remote_models.txt").write_text("0x6B13B6B43F959856\n")
+        for marker in ("expect-passenger", "expect-follow", "independent", "expect-car"):
+            (self.root / marker).touch()
+        mode = self.game / "shvi/remote.txt"
+        mode.write_bytes(b"off\r\n")
+        meet = self.game / "shvi/remote_meet.txt"
+        meet.write_bytes(b"42 24 12")
+        result = self.run_join(dict(flags, CheckOnly=True, CodeFile=""))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse((self.root / "invoked").exists())
+        result = self.run_join(flags)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue((self.root / "invoked").exists())
+        self.assertEqual(mode.read_bytes(), b"off\r\n")
+        self.assertEqual(meet.read_bytes(), b"42 24 12")
+        self.assertFalse((self.root / "friend.cfg").exists())
 
     def test_check_only_is_non_mutating(self):
         result = self.run_join({"CheckOnly": True})

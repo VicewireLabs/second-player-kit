@@ -27,3 +27,9 @@ target_compile_definitions(remote_runtime_tests PRIVATE WIN32_LEAN_AND_MEAN NOMI
 target_compile_options(remote_runtime_tests PRIVATE /W4)
 add_test(NAME remote_runtime COMMAND remote_runtime_tests)
 add_test(NAME passenger_runtime COMMAND remote_runtime_tests --passenger)
+add_test(NAME driver_runtime COMMAND remote_runtime_tests --driver)
+
+add_executable(ride_follow_tests ride_follow_tests.cpp remote_state.cpp)
+target_compile_features(ride_follow_tests PRIVATE cxx_std_20)
+target_compile_options(ride_follow_tests PRIVATE /W4)
+add_test(NAME ride_follow COMMAND ride_follow_tests)
