@@ -16,7 +16,7 @@ KIT = Path(__file__).resolve().parents[1]
 BASE = "297f58aee64f5141e6601909702ffeaf264565fc"
 PATCHES = [
     ("foxhound-mp.patch", "4eb26df2626cb905f112f2b0ba4bf304290a351f"),
-    ("foxhound-session.patch", "91ab31c4b638c6013d1a6ef32421668cfb64d07a"),
+    ("foxhound-session.patch", "d0322f01c79595cc42f4867e7e3d8cc44feb01d7"),
 ]
 REQUIRED = {
     "runtime/Join.ps1", "runtime/scripts/play-foxhound.ps1",
@@ -83,6 +83,7 @@ def verify_rust(fox, out):
             run(replay, "--ride", Path(scratch) / (role + ".vwr"), cwd=scratch)
             run(replay, "--follow", Path(scratch) / (role + ".vwr"), cwd=scratch)
             run(replay, "--gaits", Path(scratch) / (role + ".vwr"), cwd=scratch)
+            run(replay, "--skew", Path(scratch) / ("skew-" + role + ".vwt"), cwd=scratch)
         run("cargo", "build", "--release", *flags, "--features", "victory/mp",
             "-p", "victory", "-p", "g6mp-relay", "--jobs", "6", cwd=source, env=env)
 

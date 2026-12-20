@@ -901,7 +901,7 @@ void test_slot_reuse(const fs::path& dir) {
 // Replay only the synthetic loopback fixture produced by the Rust workers.
 // The copied bytes go through the actual Windows mapping and script tick.
 void replay_worker(const shvi_api& api, const fs::path& dir, const fs::path& file,
-                   Mode mode = Mode::Wrapper) {
+                   Mode mode = Mode::Wrapper, bool timed = false) {
     replaying = true;
     const bool ride = ride_mode(mode), follow = mode == Mode::Follow;
     gait_test = mode == Mode::Gaits;
@@ -917,20 +917,30 @@ void replay_worker(const shvi_api& api, const fs::path& dir, const fs::path& fil
     remote::Bytes bytes;
     Ms now = 0;
     unsigned frames = 0;
-    const bool first_driver = file.filename() == "driver.vwr";
+    const bool first_driver = file.filename() == (timed ? "skew-driver.vwt" : "driver.vwr");
+    Ms max_age = 0;
+    unsigned delayed_frames = 0;
     bool paired = false, swapped = false, cleared = false, resumed = false;
     Ms calibration_start = 0;
     unsigned seated_frames = 0;
     Ms previous_tick = 0;
     float travelled = 0;
-    std::uint64_t initial_generation = 0;
+    std::uint64_t last_generation = 0, before_outage = 0;
+    unsigned lifetimes = 0;
     while (stream.read(reinterpret_cast<char*>(bytes.data()), bytes.size())) {
         ++frames;
+        if (timed) {
+            Ms observed = 0;
+            CHECK(stream.read(reinterpret_cast<char*>(&observed), sizeof(observed)));
+            CHECK(observed >= now);
+            now = observed;
+        }
         const auto snapshot = remote::decode(bytes);
         CHECK(snapshot);
         const remote::Record* live = nullptr;
         for (const auto& r : *snapshot) {
-            now = std::max(now, r.received_ms);
+            if (timed) CHECK(r.received_ms <= now);
+            else now = std::max(now, r.received_ms);
             if (r.kind != remote::Kind::Pose) continue;
             CHECK(!live);
             live = &r;
@@ -939,6 +949,11 @@ void replay_worker(const shvi_api& api, const fs::path& dir, const fs::path& fil
         // Only the vehicle and local driver's presence are simulated here.
         // The marker, ordering, position and role come from the captured client.
         const auto revision = live ? ((live->pose.flags >> 8) & 0xffffu) : 0;
+        if (timed && live && (live->pose.flags & (remote::kPairedDriver | remote::kPairedPassenger))) {
+            const auto age = now - live->received_ms;
+            max_age = std::max(max_age, age);
+            if (age >= 50) ++delayed_frames;
+        }
         const bool local_driver = revision == (first_driver ? 2u : 3u);
         const bool local_passenger = follow && revision == (first_driver ? 3u : 2u);
         if (gait_test) {
@@ -1003,7 +1018,14 @@ void replay_worker(const shvi_api& api, const fs::path& dir, const fs::path& fil
             continue;
         }
         const auto generation = live->key.generation;
-        if (!initial_generation) initial_generation = generation;
+        // A newer local assignment can retire a stale seat before the
+        // partner's new record arrives. Count that extra lifetime separately
+        // from the one required for recovery after the outage.
+        if (generation != last_generation) {
+            CHECK(generation > last_generation);
+            ++lifetimes;
+            last_generation = generation;
+        }
         const auto epoch = (live->pose.flags >> 8) & 0xffffu;
         const std::string_view role = remote::motion_name(live->pose);
         if (epoch == 2) {
@@ -1012,15 +1034,24 @@ void replay_worker(const shvi_api& api, const fs::path& dir, const fs::path& fil
         } else if (epoch == 3) {
             CHECK(paired && role == (first_driver ? "driver" : "passenger"));
             swapped = true;
+            before_outage = generation;
         } else if (cleared && epoch == 0 && role == "walk") {
-            CHECK(generation > initial_generation && (ride || gait_test || starts == 2));
+            CHECK(before_outage && generation > before_outage);
             resumed = true;
         }
     }
     CHECK(stream.eof() && stream.gcount() == 0);
     runtime.frame(now + remote::kTimeoutMs + 1);
-    CHECK(paired && swapped && cleared && resumed);
-    CHECK(starts == deletes && moves > 2 && pins == unpins);
+    CHECK(paired && swapped);
+    CHECK(starts == deletes && pins == unpins);
+    if (timed) {
+        // This fixture exercises a switch under loss, without a relay restart.
+        CHECK(follow && delayed_frames >= 20 && max_age >= 50);
+        std::cout << "Delayed seat samples: " << delayed_frames << " frames aged at least 50 ms, "
+                  << max_age << " ms maximum, " << seat_calls << " seat requests\n";
+    } else {
+        CHECK(cleared && resumed && moves > 2);
+    }
     if (follow) {
         CHECK(seat_calls == 2 && seated_frames >= 2);
         CHECK(!mock_ped(driver) && !mock_ped(front) && steering_calls >= 10 && throttle_calls >= 10);
@@ -1035,7 +1066,7 @@ void replay_worker(const shvi_api& api, const fs::path& dir, const fs::path& fil
                   << ", mock readbacks=" << blend_reads << ", walking after reconnect\n";
     }
     else if (ride) CHECK(seat_calls == 1 && seated_frames >= 2 && !front.lo);
-    else CHECK(starts == 2 && !seat_calls);
+    else CHECK(lifetimes >= 2 && starts == lifetimes && !seat_calls);
     CHECK(status_at(dir).find("peers=0\n") != std::string::npos);
     std::cout << frames << " Windows snapshots passed through the plugin, "
               << moves << " mock placements, " << starts << " balanced replica lifetimes, "
@@ -1360,6 +1391,10 @@ int wmain(int count, wchar_t** values) {
     }
     if (count == 3 && std::wstring_view(values[1]) == L"--follow") {
         replay_worker(api, dir, values[2], Mode::Follow);
+        return 0;
+    }
+    if (count == 3 && std::wstring_view(values[1]) == L"--skew") {
+        replay_worker(api, dir, values[2], Mode::Follow, true);
         return 0;
     }
     if (count == 3 && std::wstring_view(values[1]) == L"--gaits") {

@@ -1,6 +1,7 @@
 # Second player kit (Foxhound build, 2026-12-01)
 
-Each PC shows the other player as a walking pedestrian that is moved to the other player's position.
+This private Windows kit tests remote pedestrian placement. The rebuilt
+client and plugin still need a two-PC gameplay check.
 Both PCs must run the same layer build. Since 2026-12-01 that is Foxhound v0.8.2 with the multiplayer client
 (`runtime\target\release\victory.exe`). The earlier `runtime\victory.exe` (VIctory sm86) is retired: do not mix them.
 
@@ -115,6 +116,18 @@ and does not extend the seat timeout. The plugin starts a new motion sample
 when the seat assignment changes, even if the player keeps the same role.
 Vehicle rendering, seat attachments and character animations still need in-game
 verification.
+
+The client waits up to 250 ms for a matching driver and passenger update
+in the same seat assignment. It measures that time from the first packet
+and keeps up to 32 revisions from each side. Late copies cannot renew a
+seat confirmation. A newer assignment immediately retires the old one,
+including when the partner's update is still in flight.
+
+The Windows suite runs two additional native processes on loopback for a
+loss and delay test. The relay fixture holds passenger packets for three
+or four updates, drops selected packets on both sides, and delays and
+duplicates the first switch request. Timed replays keep the original
+arrival and observation times so the plugin sees the actual delay.
 
 ### Experimental front passenger
 
