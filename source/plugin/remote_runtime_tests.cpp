@@ -15,6 +15,14 @@ namespace {
 
 constexpr Model kModel = 0x6B13B6B43F959856ULL;
 constexpr Ref kLocal{1, 2};
+constexpr Ref kVehicle{80, 5};
+constexpr Ref kOccupant{81, 5};
+Ref driver{}, front{};
+bool vehicle_present = false, seat_free = true, allow_seating = true;
+unsigned seat_calls = 0;
+bool seated_test = false;
+Vec3 driven_at{};
+bool missing_seat_native = false;
 constexpr std::uint64_t kTaskStateBits = 0xFF0000ull;
 constexpr std::uint64_t kRunningWord = 0x1122334440030012ull;
 constexpr std::uint32_t kBorrowedOwner = 11;
@@ -59,6 +67,7 @@ MockPed* mock_ped(const Ref& ref) {
 
 void* entity(const Ref* ref) {
     if (same_ref(*ref, kLocal)) return &starts;
+    if (same_ref(*ref, kVehicle) && vehicle_present) return &vehicle_present;
     const auto mock = mock_ped(*ref);
     return mock && mock->live ? mock : nullptr;
 }
@@ -96,7 +105,40 @@ std::uint64_t* call() {
         break;
     case hash("IS_ENTITY_A_PED"):
         CHECK(argc == 2);
-        ret[0] = 1;
+        ret[0] = !same_ref(ped, kVehicle);
+        break;
+    case hash("IS_PED_IN_ANY_VEHICLE"):
+        CHECK(seated_test && argc == 5);
+        ret[0] = vehicle_present && (same_ref(ped, kLocal) || same_ref(ped, front));
+        break;
+    case hash("GET_VEHICLE_PED_IS_USING"):
+        CHECK(seated_test && same_ref(ped, kLocal) && argc == 3 && !args[2]);
+        if (vehicle_present) { ret[0] = kVehicle.lo; ret[1] = kVehicle.hi; }
+        break;
+    case hash("IS_ENTITY_A_VEHICLE"):
+        CHECK(seated_test && argc == 2);
+        ret[0] = same_ref(ped, kVehicle) && vehicle_present;
+        break;
+    case hash("GET_PED_IN_VEHICLE_SEAT"): {
+        CHECK(seated_test && same_ref(ped, kVehicle) && argc == 3);
+        const auto seat = static_cast<std::int32_t>(args[2]);
+        CHECK(seat == -1 || seat == 0);
+        const auto occupant = seat == -1 ? driver : front;
+        ret[0] = occupant.lo;
+        ret[1] = occupant.hi;
+        break;
+    }
+    case hash("IS_VEHICLE_SEAT_FREE"):
+        CHECK(seated_test && same_ref(ped, kVehicle) && argc == 3 && args[2] == 0);
+        ret[0] = seat_free && !front.lo;
+        break;
+    case hash("SET_PED_INTO_VEHICLE"):
+        CHECK(seated_test && argc == 5 && args[4] == 0);
+        CHECK(mock_ped(ped) && mock_ped(ped)->live);
+        CHECK(vehicle_present && args[2] == kVehicle.lo && args[3] == kVehicle.hi);
+        CHECK(same_ref(driver, kLocal) && !front.lo && seat_free);
+        if (allow_seating) front = ped;
+        ++seat_calls;
         break;
     case hash("IS_PED_A_PLAYER"):
         CHECK(argc == 2);
@@ -104,6 +146,11 @@ std::uint64_t* call() {
         break;
     case hash("GET_ENTITY_COORDS"):
         CHECK(argc == 3 && same_ref(ped, kLocal));
+        if (replaying && vehicle_present) {
+            ret[0] = shvi_f2u(driven_at[0]) | (shvi_f2u(driven_at[1]) << 32);
+            ret[1] = shvi_f2u(driven_at[2]);
+            break;
+        }
         if (replaying) {
             ret[0] = shvi_f2u(-2755.f) | (shvi_f2u(-2915.f) << 32);
             ret[1] = shvi_f2u(12.f);
@@ -118,12 +165,15 @@ std::uint64_t* call() {
         break;
     case hash("SET_ENTITY_COORDS"):
         CHECK(argc == 9 && mock_ped(ped) && mock_ped(ped)->live);
+        CHECK(!same_ref(ped, front));
         if (replaying) check_circle(args[2], args[3]);
         else CHECK(args[3] == shvi_f2u(10.0f));
         CHECK(args[7] == 0 && args[8] == shvi_f2u(-1.0f));
         ++moves;
         break;
     case hash("SET_ENTITY_HEADING"):
+        CHECK(!same_ref(ped, front));
+        [[fallthrough]];
     case hash("SET_ENTITY_INVINCIBLE"):
     case hash("CLEAR_PED_TASKS"):
     case hash("SET_BLOCKING_OF_NON_TEMPORARY_EVENTS"):
@@ -137,6 +187,7 @@ std::uint64_t* call() {
         auto& ref = *reinterpret_cast<Ref*>(args[0]);
         auto* object = mock_ped(ref);
         CHECK(object && object->live);
+        if (same_ref(ref, front)) front = {};
         object->live = false;
         ref = {};
         ++deletes;
@@ -160,7 +211,10 @@ shvi_api mock_api() {
         return SHVI_OK;
     };
     api.script_wait = [](std::uint32_t) { CHECK(false); };
-    api.native_exists = [](std::uint64_t) { ++native_lookups; return 1; };
+    api.native_exists = [](std::uint64_t name) {
+        ++native_lookups;
+        return missing_seat_native && name == hash("SET_PED_INTO_VEHICLE") ? 0 : 1;
+    };
     api.native_init = init;
     api.native_push64 = [](std::uint64_t v) { args.at(argc++) = v; };
     api.native_call = call;
@@ -309,7 +363,8 @@ public:
         CloseHandle(lock);
     }
 
-    void record(std::size_t slot, remote::Kind kind, Key key, Ms tick, float x_offset = 0.0f) {
+    void record(std::size_t slot, remote::Kind kind, Key key, Ms tick, float x_offset = 0.0f,
+                std::uint32_t flags = 1) {
         auto* p = bytes.data() + remote::kHeaderBytes + remote::kRecordBytes * slot;
         std::memset(p, 0, remote::kRecordBytes);
         put(p, 0, static_cast<std::uint32_t>(kind));
@@ -318,7 +373,7 @@ public:
         put(p, 16, tick);
         if (kind == remote::Kind::Pose) {
             put(p, 24, ++seq);
-            put(p, 28, std::uint32_t{1});
+            put(p, 28, flags);
             put(p, 32, 102.0f + static_cast<float>(slot) + x_offset);
             put(p, 36, 200.0f);
             put(p, 40, 10.0f);
@@ -735,10 +790,11 @@ void test_slot_reuse(const fs::path& dir) {
 
 // Replay only the synthetic loopback fixture produced by the Rust workers.
 // The copied bytes go through the actual Windows mapping and script tick.
-void replay_worker(const shvi_api& api, const fs::path& dir, const fs::path& file) {
+void replay_worker(const shvi_api& api, const fs::path& dir, const fs::path& file, bool ride = false) {
     replaying = true;
+    seated_test = ride;
     load_mock(api, kXboxBuild);
-    std::ofstream(dir / "remote.txt") << "on\n";
+    std::ofstream(dir / "remote.txt") << (ride ? "on ride\n" : "on\n");
     std::ofstream(dir / "remote_models.txt") << "0x6B13B6B43F959856\n";
     TestPublisher writer;
     Runtime runtime(dir, true);
@@ -749,6 +805,7 @@ void replay_worker(const shvi_api& api, const fs::path& dir, const fs::path& fil
     unsigned frames = 0;
     const bool first_driver = file.filename() == "driver.vwr";
     bool paired = false, swapped = false, cleared = false, resumed = false;
+    unsigned seated_frames = 0;
     std::uint64_t initial_generation = 0;
     while (stream.read(reinterpret_cast<char*>(bytes.data()), bytes.size())) {
         ++frames;
@@ -762,12 +819,25 @@ void replay_worker(const shvi_api& api, const fs::path& dir, const fs::path& fil
             live = &r;
         }
         if (!now) continue;
+        // Only the vehicle and local driver's presence are simulated here.
+        // The marker, ordering, position and role come from the captured client.
+        const auto revision = live ? ((live->pose.flags >> 8) & 0xffffu) : 0;
+        vehicle_present = ride && revision == (first_driver ? 2u : 3u);
+        driver = vehicle_present ? kLocal : Ref{};
+        if (vehicle_present) driven_at = live->pose.pos;
         writer.publish(bytes);
         const auto before = starts;
         runtime.frame(now);
         if (starts > before) {
             complete(before, {10 + before, 3});
             runtime.frame(now);
+        }
+        if (ride) {
+            if (!vehicle_present) CHECK(!front.lo);
+            if (front.lo) {
+                CHECK(live && remote::seat(live->pose) == 2);
+                ++seated_frames;
+            }
         }
         if (!live) {
             if (swapped) {
@@ -787,23 +857,129 @@ void replay_worker(const shvi_api& api, const fs::path& dir, const fs::path& fil
             CHECK(paired && role == (first_driver ? "driver" : "passenger"));
             swapped = true;
         } else if (cleared && epoch == 0 && role == "walk") {
-            CHECK(generation > initial_generation && starts == 2);
+            CHECK(generation > initial_generation && (ride || starts == 2));
             resumed = true;
         }
     }
     CHECK(stream.eof() && stream.gcount() == 0);
     runtime.frame(now + remote::kTimeoutMs + 1);
     CHECK(paired && swapped && cleared && resumed);
-    CHECK(starts == 2 && deletes == 2 && moves > 2 && pins == unpins);
+    CHECK(starts == deletes && moves > 2 && pins == unpins);
+    if (ride) CHECK(seat_calls == 1 && seated_frames >= 2 && !front.lo);
+    else CHECK(starts == 2 && !seat_calls);
     CHECK(status_at(dir).find("peers=0\n") != std::string::npos);
     std::cout << frames << " Windows snapshots passed through the plugin, "
-              << moves << " mock placements, two balanced replica lifetimes\n";
+              << moves << " mock placements, " << starts << " balanced replica lifetimes, "
+              << seat_calls << " passenger placements, " << seated_frames << " seated frames\n";
+}
+
+void test_front_seat(const shvi_api& api, const fs::path& dir) {
+    seated_test = true;
+    load_mock(api, kXboxBuild);
+    std::ofstream(dir / "remote_models.txt") << "0x6B13B6B43F959856\n";
+    std::ofstream(dir / "remote.txt") << "on ride\n";
+    TestPublisher writer;
+    constexpr auto passenger = (2u << 24) | (7u << 8);
+    static constexpr auto pair = passenger | (1u << 31);
+    constexpr Key peer{7, 1};
+    missing_seat_native = true;
+    {
+        Runtime blocked(dir, true);
+        writer.record(0, remote::Kind::Pose, peer, 500, 0, pair);
+        blocked.frame(500);
+        CHECK(status_at(dir).find("mode=blocked\n") != std::string::npos && !starts);
+    }
+    missing_seat_native = false;
+    Runtime runtime(dir, true);
+    auto tick = [&](Ms now, std::uint32_t flags = pair, float offset = 0) {
+        writer.record(0, remote::Kind::Pose, peer, now, offset, flags);
+        runtime.frame(now);
+    };
+    tick(1000); // no local vehicle
+    vehicle_present = true;
+    driver = kOccupant;
+    tick(1100); // wrong driver
+    driver = kLocal;
+    front = kOccupant;
+    tick(1200);
+    CHECK(same_ref(front, kOccupant));
+    front = {};
+    seat_free = false;
+    tick(1300);
+    seat_free = true;
+    tick(1400, passenger); // no matching driver echo
+    tick(1500, pair, 30.f);
+    CHECK(starts == 0 && seat_calls == 0);
+    tick(1600);
+    CHECK(starts == 1);
+    complete(0, {10, 3});
+    tick(1650);
+    CHECK(seat_calls == 1 && same_ref(front, {10, 3}) && moves == 0);
+    tick(1700);
+    tick(1800, passenger); // one missing driver acknowledgement
+    tick(1850);
+    tick(2000);
+    CHECK(status_at(dir).find("front_passenger=1\n") != std::string::npos);
+    CHECK(seat_calls == 1 && moves == 0);
+    runtime.frame(2251); // stale authority retires the passenger promptly
+    CHECK(!front.lo && deletes == 1 && moves == 0);
+    tick(2600);
+    CHECK(starts == 2);
+    complete(1, {11, 3});
+    front = kOccupant; // another passenger sat down while the model was loading
+    tick(2650);
+    CHECK(same_ref(front, kOccupant) && seat_calls == 1 && deletes == 2);
+    front = {};
+    tick(3200);
+    CHECK(starts == 3);
+    complete(2, {12, 3});
+    tick(3250);
+    tick(3300);
+    CHECK(front.lo == 12 && seat_calls == 2);
+    tick(3350, (1u << 24) | (8u << 8)); // driver handoff
+    CHECK(!front.lo && deletes == 3 && moves == 0);
+    tick(3900);
+    CHECK(starts == 4);
+    complete(3, {13, 3});
+    allow_seating = false;
+    for (Ms now = 3950; now <= 4500; now += 50) tick(now);
+    CHECK(!front.lo && seat_calls == 3 && moves == 0 && deletes == 4);
+    CHECK(status_at(dir).find("front_passenger=0\n") != std::string::npos);
+    allow_seating = true;
+    tick(5300);
+    CHECK(starts == 5);
+    complete(4, {14, 3});
+    tick(5350);
+    tick(5400);
+    CHECK(front.lo == 14 && seat_calls == 4);
+    driver = kOccupant;
+    tick(5450);
+    CHECK(!front.lo && deletes == 5);
+    driver = kLocal;
+    tick(6000);
+    CHECK(starts == 6); // Successful boarding must renew the failure budget.
+    complete(5, {15, 3});
+    tick(6050);
+    tick(6100);
+    CHECK(front.lo == 15 && seat_calls == 5);
+    writer.record(0, remote::Kind::Left, peer, 6150);
+    runtime.frame(6150);
+    CHECK(!front.lo && deletes == 6 && pins == unpins && moves == 0);
+    std::cout << "Front seat ownership, occupancy, readback, stale pair, handoff and leave passed\n";
 }
 
 int wmain(int count, wchar_t** values) {
     const auto api = mock_api();
     const auto dir = fs::current_path() / (L"mock-shvi-" + std::to_wstring(GetCurrentProcessId()));
     CHECK(fs::create_directory(dir));
+    if (count == 2 && std::wstring_view(values[1]) == L"--passenger") {
+        test_front_seat(api, dir);
+        return 0;
+    }
+    if (count == 3 && std::wstring_view(values[1]) == L"--ride") {
+        replay_worker(api, dir, values[2], true);
+        return 0;
+    }
     if (count == 2) {
         replay_worker(api, dir, values[1]);
         return 0;

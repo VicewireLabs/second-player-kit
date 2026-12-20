@@ -51,11 +51,14 @@ std::optional<Snapshot> decode(std::span<const std::uint8_t> bytes);
 bool plausible_position(const Vec3& position);
 float distance_squared(const Vec3& a, const Vec3& b);
 float engine_heading(float radians);
+std::uint32_t seat(const Pose& pose);
 
 class Track {
 public:
     void accept(const Record& record, std::uint64_t now);
     std::optional<Pose> sample(std::uint64_t now) const;
+    // Seat decisions use the last accepted record, never an interpolated flag.
+    const Record* latest() const { return count_ ? &samples_[count_ - 1] : nullptr; }
     Key key() const { return key_; }
 
 private:
@@ -66,7 +69,7 @@ private:
 };
 
 std::string_view trim(std::string_view text);
-enum class Mode { Off, Wrapper, Ambient, Lead, LeadFree, Ghost, GhostLead };
+enum class Mode { Off, Wrapper, Ambient, Lead, LeadFree, Ghost, GhostLead, Ride };
 Mode parse_mode(std::string_view text);
 
 // Candidate mailbox extension. Only the local equipped key is sampled today.

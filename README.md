@@ -92,7 +92,7 @@ PC, work in a separate copy of the runtime. Use the build output's
 `rust/release/victory.exe` as `target/release/victory.exe` in that copy,
 put `shared-car.sha256` beside `Join.ps1`, and use the matching
 `plugin/shvi/plugins/vicewire_remote.asi` in the isolated test installation.
-Keep your original files. The two checksums catch mixed builds.
+Keep your original files. The checksums catch mixed builds.
 
 Use `-SharedCar -Relay 127.0.0.1:47860 -CheckOnly` with the usual game
 path for a local preflight. The check runs before any room code prompt.
@@ -115,3 +115,22 @@ and does not extend the seat timeout. The plugin starts a new motion sample
 when the seat assignment changes, even if the player keeps the same role.
 Vehicle rendering, seat attachments and character animations still need in-game
 verification.
+
+### Experimental front passenger
+
+Use the current `Join.ps1` with the client, plugin and `shared-car.sha256`
+from one verified build. Add `-IndependentPeds -SharedCar -RenderPassenger`
+and the explicit private `-Relay` to the join command. Start with `-CheckOnly`.
+The model allowlist is required. This mode skips the automatic meeting
+teleport unless you set `-Meet` explicitly. It never starts a vehicle.
+
+On the driver's PC, the local player must already be driving and the front
+passenger seat must be free. The plugin checks a paired relay update before
+it asks the game to seat its own replica. `front_passenger=1` in
+`remote_status.txt` means the game interface returned that replica in the
+seat. A handoff, lost authority or disconnect retires the replica. Remote
+drivers are hidden in this mode. It does not move the local player into a
+seat or create a vehicle for the other PC.
+
+The Windows tests replay two network clients through a mock game interface.
+In-game placement, passenger-side driving and animation still need testing.

@@ -16,7 +16,7 @@ KIT = Path(__file__).resolve().parents[1]
 BASE = "297f58aee64f5141e6601909702ffeaf264565fc"
 PATCHES = [
     ("foxhound-mp.patch", "4eb26df2626cb905f112f2b0ba4bf304290a351f"),
-    ("foxhound-session.patch", "315328da79c97d9682d0b832074efaca537f6e77"),
+    ("foxhound-session.patch", "fc3b6d0dc7e3136952026da5147c581da124e405"),
 ]
 REQUIRED = {
     "runtime/Join.ps1", "runtime/scripts/play-foxhound.ps1",
@@ -80,6 +80,7 @@ def verify_rust(fox, out):
         replay = out / "plugin/Release/remote_runtime_tests.exe"
         for role in ("driver", "passenger"):
             run(replay, Path(scratch) / (role + ".vwr"), cwd=scratch)
+            run(replay, "--ride", Path(scratch) / (role + ".vwr"), cwd=scratch)
         run("cargo", "build", "--release", *flags, "--features", "victory/mp",
             "-p", "victory", "-p", "g6mp-relay", "--jobs", "6", cwd=source, env=env)
 
@@ -118,6 +119,7 @@ def main():
     client = out / "rust/release/victory.exe"
     replica = out / "plugin/shvi/plugins/vicewire_remote.asi"
     manifest = f"{digest(client)} *{client.name}\n{digest(replica)} *{replica.name}\n"
+    manifest += f"{digest(KIT / 'runtime/Join.ps1')} *Join.ps1\n"
     with tempfile.NamedTemporaryFile(dir=out, mode="w", encoding="ascii", delete=False) as stamp:
         stamp.write(manifest)
     Path(stamp.name).replace(out / "shared-car.sha256")

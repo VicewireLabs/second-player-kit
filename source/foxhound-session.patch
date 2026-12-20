@@ -154,7 +154,7 @@ index 87f9c56..b1205c5 100644
      fn consensus_needs_a_quorum_and_ignores_junk() {
          let p = [-2755.5, -2915.6, 12.9];
 diff --git a/crates/g6mp-client/src/win.rs b/crates/g6mp-client/src/win.rs
-index 7b676d7..8a8dade 100644
+index 7b676d7..694fbbf 100644
 --- a/crates/g6mp-client/src/win.rs
 +++ b/crates/g6mp-client/src/win.rs
 @@ -4,12 +4,12 @@
@@ -337,9 +337,17 @@ index 7b676d7..8a8dade 100644
                  }
                  None => unknown += 1,
              }
-@@ -355,29 +405,39 @@ fn network(cfg: &Config, image: Option<u64>) -> std::io::Result<()> {
+@@ -353,31 +403,46 @@ fn network(cfg: &Config, image: Option<u64>) -> std::io::Result<()> {
+             }
+         }
          match recv_one(&socket, &mut buf) {
-             Recv::Got(n, _) => match Packet::decode(&buf[..n]).map(|p| (p.sender, p.message)) {
+-            Recv::Got(n, _) => match Packet::decode(&buf[..n]).map(|p| (p.sender, p.message)) {
++            Recv::Got(n, _) => match Packet::decode(&buf[..n]).map(|mut p| {
++                if let Message::State(s) = &mut p.message {
++                    *s = seats::network_state(*s);
++                }
++                (p.sender, p.message)
++            }) {
                  Ok((0, Message::Welcome { id: mine })) if mine != 0 => {
 +                    let Some(stamp) = g6mp_proto::session_start(&buf[..n]) else { continue };
 +                    if stamp != 0 && stamp != started { continue; }
@@ -386,7 +394,7 @@ index 7b676d7..8a8dade 100644
                          publisher.left(who);
                      }
                      if remote.left(who)
-@@ -387,15 +447,16 @@ fn network(cfg: &Config, image: Option<u64>) -> std::io::Result<()> {
+@@ -387,15 +452,17 @@ fn network(cfg: &Config, image: Option<u64>) -> std::io::Result<()> {
                      }
                      log(&format!("- {who}"));
                  }
@@ -397,8 +405,10 @@ index 7b676d7..8a8dade 100644
 +                Ok((who, Message::State(s))) if id != 0 && who != 0 && who != id => {
                      heard += 1;
 -                    if id != 0 && who != id && let Some(publisher) = &mut publisher {
+-                        publisher.state(who, s);
 +                    if let Some(publisher) = publisher.as_mut() {
-                         publisher.state(who, s);
++                        let local = seats.publisher_state(cfg.shared_car, s, Instant::now());
++                        publisher.state(who, local);
                      }
                      // Only states the game can take reach the ghost (see acceptable_remote).
 -                    if id != 0
@@ -408,7 +418,7 @@ index 7b676d7..8a8dade 100644
                          && acceptable_remote(s.pos, s.vel, s.heading)
                          && remote.accept(who, s.seq)
                          && let Ok(mut t) = crate::ghost::TARGET.lock()
-@@ -436,3 +497,6 @@ mod tests {
+@@ -436,3 +503,6 @@ mod tests {
          assert!(peer.accept(2, 1));
      }
  }
@@ -417,10 +427,10 @@ index 7b676d7..8a8dade 100644
 +mod loopback;
 diff --git a/crates/g6mp-client/src/win/loopback.rs b/crates/g6mp-client/src/win/loopback.rs
 new file mode 100644
-index 0000000..e9ed6ec
+index 0000000..91340c5
 --- /dev/null
 +++ b/crates/g6mp-client/src/win/loopback.rs
-@@ -0,0 +1,191 @@
+@@ -0,0 +1,193 @@
 +//! Two independent Windows workers with synthetic input. No game is loaded.
 +use super::*;
 +use g6mp_proto::ride::{DRIVER, PASSENGER};
@@ -459,6 +469,7 @@ index 0000000..e9ed6ec
 +    let mut assigned = false;
 +    let mut swapped = false;
 +    let mut reset = false;
++    let mut paired_at = None;
 +    network(
 +        &cfg,
 +        None,
@@ -472,7 +483,8 @@ index 0000000..e9ed6ec
 +                Some((role, 2)) => {
 +                    assert_eq!(role, if drive { DRIVER } else { PASSENGER });
 +                    assigned = true;
-+                    if drive {
++                    let paired = *paired_at.get_or_insert(now);
++                    if drive && now.duration_since(paired) >= Duration::from_millis(250) {
 +                        seats.input("2 switch", now);
 +                    }
 +                }
@@ -614,14 +626,22 @@ index 0000000..e9ed6ec
 +}
 diff --git a/crates/g6mp-client/src/win/seats.rs b/crates/g6mp-client/src/win/seats.rs
 new file mode 100644
-index 0000000..c56707d
+index 0000000..528a252
 --- /dev/null
 +++ b/crates/g6mp-client/src/win/seats.rs
-@@ -0,0 +1,135 @@
+@@ -0,0 +1,298 @@
 +//! Opt-in private room controls. Role changes only come from a newer self
 +//! echo. The operator file is an input for native testing, never a save.
 +use super::{Duration, Instant, Path, PlayerState, acceptable_remote, log};
 +use g6mp_proto::ride::*;
++
++/// Local mailbox confirmation only. Never trusted from a network packet.
++pub(super) const CONFIRMED_PASSENGER: u32 = 1u32 << 31;
++
++pub(super) fn network_state(mut state: PlayerState) -> PlayerState {
++    state.flags &= !CONFIRMED_PASSENGER;
++    state
++}
 +
 +#[derive(Default)]
 +pub(super) struct Seats {
@@ -631,6 +651,7 @@ index 0000000..c56707d
 +    command: Option<(u32, Instant)>,
 +    seen: Option<u64>,
 +    next_poll: Option<Instant>,
++    acknowledged: Option<(PlayerState, Instant)>,
 +}
 +
 +impl Seats {
@@ -640,6 +661,10 @@ index 0000000..c56707d
 +    }
 +
 +    pub(super) fn observe(&mut self, state: PlayerState) {
++        self.observe_at(state, Instant::now());
++    }
++
++    fn observe_at(&mut self, state: PlayerState, now: Instant) {
 +        let new_role = state.flags & COMMAND;
 +        if !matches!(new_role, 0 | DRIVER | PASSENGER)
 +            || !acceptable_remote(state.pos, state.vel, state.heading)
@@ -662,6 +687,35 @@ index 0000000..c56707d
 +            log(&format!("shared car: {label}, epoch {new_epoch}"));
 +        }
 +        self.last = Some(state.seq);
++        self.acknowledged = Some((state, now));
++    }
++
++    pub(super) fn publisher_state(
++        &self,
++        enabled: bool,
++        mut state: PlayerState,
++        now: Instant,
++    ) -> PlayerState {
++        // Input was sanitized at decode. Publisher's bounded Peers owns remote
++        // sequence ordering, departure tombstones and capacity enforcement.
++        if !enabled {
++            return state;
++        }
++        if let Some((driver, received)) = self.acknowledged
++            && now.saturating_duration_since(received) < Duration::from_millis(250)
++            && driver.flags & COMMAND == DRIVER
++            && state.flags & COMMAND == PASSENGER
++            && acceptable_remote(state.pos, state.vel, state.heading)
++            && epoch(driver.flags) == epoch(state.flags)
++            && driver.seq == state.seq
++            && driver.time_ms == state.time_ms
++            && driver.pos == state.pos
++            && driver.vel == state.vel
++            && driver.heading == state.heading
++        {
++            state.flags |= CONFIRMED_PASSENGER;
++        }
++        state
 +    }
 +
 +    pub(super) fn poll(&mut self, dir: &Path, now: Instant) {
@@ -752,6 +806,127 @@ index 0000000..c56707d
 +    s.observe(pose(1, stamp(10)));
 +    s.input("3 switch", t);
 +    assert_eq!(s.flags(t), stamp(10));
++}
++
++#[cfg(test)]
++mod confirmation_tests {
++    use super::*;
++    use crate::mailbox::Peers;
++
++    fn pose(seq: u32, flags: u32) -> PlayerState {
++        PlayerState {
++            seq,
++            time_ms: 100,
++            flags: stamp(7) | flags,
++            pos: [50., 51., 2.],
++            vel: [2., 0., 0.],
++            heading: 1.,
++        }
++    }
++    fn local(seats: &Seats, enabled: bool, state: PlayerState, now: Instant) -> PlayerState {
++        seats.publisher_state(enabled, network_state(state), now)
++    }
++    fn marked(state: PlayerState) -> bool {
++        state.flags & CONFIRMED_PASSENGER != 0
++    }
++
++    #[test]
++    fn matching_pairs_publish_but_peers_reject_duplicates_and_departures() {
++        let t = Instant::now();
++        let mut seats = Seats::default();
++        let mut peers = Peers::default();
++        seats.observe_at(pose(10, DRIVER), t);
++        let passenger = local(&seats, true, pose(10, PASSENGER), t);
++        assert!(marked(passenger));
++        assert!(peers.state(2, passenger, 0));
++        assert!(!peers.state(2, passenger, 1));
++        seats.observe_at(pose(11, DRIVER), t);
++        let passenger = local(&seats, true, pose(11, PASSENGER), t);
++        assert!(marked(passenger));
++        assert!(peers.state(2, passenger, 2));
++        assert!(peers.left(2, 3));
++        seats.observe_at(pose(12, DRIVER), t);
++        assert!(!peers.state(2, local(&seats, true, pose(12, PASSENGER), t), 4));
++    }
++
++    #[test]
++    fn mismatched_pose_revision_epoch_and_role_fail_closed() {
++        let t = Instant::now();
++        let passenger = pose(10, PASSENGER | CONFIRMED_PASSENGER);
++        let mut cases = Vec::new();
++        let mut wrong = passenger;
++        wrong.pos[0] += 1.;
++        cases.push(wrong);
++        let mut wrong = passenger;
++        wrong.vel[0] += 1.;
++        cases.push(wrong);
++        let mut wrong = passenger;
++        wrong.heading += 1.;
++        cases.push(wrong);
++        let mut wrong = passenger;
++        wrong.time_ms += 1;
++        cases.push(wrong);
++        let mut wrong = passenger;
++        wrong.seq += 1;
++        cases.push(wrong);
++        let mut wrong = passenger;
++        wrong.flags = stamp(8) | PASSENGER;
++        cases.push(wrong);
++        let mut wrong = passenger;
++        wrong.flags = stamp(7) | DRIVER;
++        cases.push(wrong);
++        for wrong in cases {
++            let mut seats = Seats::default();
++            seats.observe_at(pose(10, DRIVER), t);
++            assert!(!marked(local(&seats, true, wrong, t)));
++        }
++        let mut seats = Seats::default();
++        seats.observe_at(pose(10, PASSENGER), t);
++        assert!(!marked(local(&seats, true, passenger, t)));
++    }
++
++    #[test]
++    fn stale_reset_and_disabled_states_cannot_confirm() {
++        let t = Instant::now();
++        let passenger = pose(10, PASSENGER | CONFIRMED_PASSENGER);
++        let mut seats = Seats::default();
++        seats.observe_at(pose(10, DRIVER), t);
++        assert!(!marked(local(&seats, false, passenger, t)));
++        assert!(!marked(local(
++            &seats,
++            true,
++            passenger,
++            t + Duration::from_millis(250)
++        )));
++        seats.reset();
++        assert!(!marked(local(&seats, true, passenger, t)));
++    }
++
++    #[test]
++    fn passenger_before_self_and_old_self_echoes_cannot_replace_published_state() {
++        let t = Instant::now();
++        let mut seats = Seats::default();
++        let mut peers = Peers::default();
++        let early = local(&seats, true, pose(10, PASSENGER), t);
++        assert!(!marked(early));
++        assert!(peers.state(2, early, 0));
++        seats.observe_at(pose(10, DRIVER), t);
++        // A replay after the self echo cannot upgrade an already stored revision.
++        assert!(!peers.state(2, local(&seats, true, pose(10, PASSENGER), t), 1));
++        let bytes = peers.encode();
++        let flags = u32::from_le_bytes(bytes[44..48].try_into().unwrap());
++        assert_eq!(flags & CONFIRMED_PASSENGER, 0);
++        seats.observe_at(pose(11, PASSENGER), t);
++        seats.observe_at(pose(10, DRIVER), t);
++        let newer = local(&seats, true, pose(11, PASSENGER), t);
++        assert!(!marked(newer));
++        assert!(peers.state(2, newer, 2));
++        assert!(!peers.state(2, early, 3));
++        seats.observe_at(pose(12, DRIVER), t);
++        let recovered = local(&seats, true, pose(12, PASSENGER), t);
++        assert!(marked(recovered));
++        assert!(peers.state(2, recovered, 4));
++    }
 +}
 diff --git a/crates/g6mp-proto/src/lib.rs b/crates/g6mp-proto/src/lib.rs
 index 3f9337d..052b11d 100644

@@ -229,6 +229,20 @@ struct AmbientLease {
     float heading;
 };
 
+// Local to this process. Only the network worker can mark a passenger after
+// comparing the relay's paired states. A remote packet cannot set this bit.
+constexpr std::uint32_t kPairedPassenger = 1u << 31;
+constexpr Ms kPairFreshMs = 250;
+constexpr Ms kSeatReadbackMs = 500;
+struct FrontSeat {
+    Ref vehicle;
+    const void* entity;
+    std::uint16_t epoch;
+    Ms paired_at;
+    Ms requested_at;
+    bool confirmed;
+};
+
 struct Replica {
     Key key{};
     Phase phase = Phase::Active;
@@ -251,6 +265,7 @@ struct Replica {
     bool initialized = false;
     bool delete_issued = false;
     std::optional<Pose> applied;
+    std::optional<FrontSeat> front;
     std::optional<AmbientLease> ambient;
     // The other lead character stands in for this peer. `ambient` then holds where he was parked.
     bool lead = false;
@@ -403,6 +418,13 @@ private:
         } else if (!check_natives(wrapper)) {
             return;
         }
+        if (requested == Mode::Ride) {
+            constexpr const char* ride[] = {
+                "IS_PED_IN_ANY_VEHICLE", "GET_VEHICLE_PED_IS_USING", "IS_ENTITY_A_VEHICLE",
+                "GET_PED_IN_VEHICLE_SEAT", "IS_VEHICLE_SEAT_FREE", "SET_PED_INTO_VEHICLE",
+            };
+            if (!check_natives(ride)) return;
+        }
         const auto text = read_file(models_, static_cast<DWORD>(remote::kModelFileBytes));
         const auto list = text ? remote::parse_models(*text) : std::nullopt;
         if (!list) return failure("missing or invalid remote_models.txt");
@@ -411,7 +433,7 @@ private:
             return failure("first allowlisted model is unavailable or is not a ped");
         }
         has_model_loaded_ = shvi::native_exists("HAS_MODEL_LOADED");
-        has_tick_owner_ = requested == Mode::Wrapper && shvi::native_exists("GET_ID_OF_THIS_THREAD");
+        has_tick_owner_ = requested != Mode::Ambient && shvi::native_exists("GET_ID_OF_THIS_THREAD");
         ready_ = true;
     }
 
@@ -439,12 +461,55 @@ private:
         }
     }
 
+    // Never create, steer or move a vehicle. The local player must already
+    // occupy its driver seat. Only a plugin-created pedestrian may board.
+    std::optional<FrontSeat> passenger(const Replica& r, const remote::Record& sample,
+                                       const LocalPlayer& local, Ms now) {
+        const auto& p = sample.pose;
+        const auto epoch = static_cast<std::uint16_t>(p.flags >> 8);
+        if (remote::seat(p) != 2 || (r.front && r.front->epoch != epoch)) return {};
+        // One lost driver echo must not repeatedly recreate a seated peer.
+        // Only a fresh exact match can initiate a seat request.
+        const Ms paired = (p.flags & kPairedPassenger) ? sample.received_ms
+            : (r.front && r.front->confirmed ? r.front->paired_at : 0);
+        if (!paired || now < paired || now - paired >= kPairFreshMs) return {};
+        const float radius = r.front ? 25.f : 4.f;
+        if (remote::distance_squared(local.pos, p.pos) > radius * radius
+            || !A::IS_PED_IN_ANY_VEHICLE(local.ref, false, false, false)) return {};
+        const Ref vehicle = A::GET_VEHICLE_PED_IS_USING(local.ref, false);
+        const auto ptr = vehicle.lo ? shvi::entity_ptr(vehicle) : nullptr;
+        if (!ptr || !A::DOES_ENTITY_EXIST(vehicle) || !A::IS_ENTITY_A_VEHICLE(vehicle)
+            || !same_ref(A::GET_PED_IN_VEHICLE_SEAT(vehicle, -1), local.ref)) return {};
+        if (r.front && (!same_ref(vehicle, r.front->vehicle) || ptr != r.front->entity)) return {};
+        const auto occupant = A::GET_PED_IN_VEHICLE_SEAT(vehicle, 0);
+        const bool seated = r.front && r.entity && same_ref(occupant, r.ped);
+        if (!seated) {
+            if (occupant.lo || occupant.hi || !A::IS_VEHICLE_SEAT_FREE(vehicle, 0)) return {};
+            if (r.front && r.front->confirmed) return {};
+            if (r.front && now - r.front->requested_at >= kSeatReadbackMs) {
+                failure("passenger placement not confirmed");
+                return {};
+            }
+        }
+        return FrontSeat{vehicle, ptr, epoch, paired, r.front ? r.front->requested_at : now, seated};
+    }
+
     void step(std::size_t i, const std::optional<Pose>& pose, const LocalPlayer& local, Ms now) {
         auto& r = replicas_[i];
         const auto key = tracks_[i].key();
         const float radius = r.key == key && r.phase == Phase::Active && (r.entity || r.pin) ? kLeaveRadius : kEnterRadius;
-        const bool wanted = pose && local.position_valid && remote::plausible_position(pose->pos)
+        bool wanted = pose && local.position_valid && remote::plausible_position(pose->pos)
             && remote::distance_squared(pose->pos, local.pos) <= radius * radius;
+        std::optional<FrontSeat> front;
+        if (wanted && requested_ == Mode::Ride && remote::seat(*pose)) {
+            if (const auto* latest = tracks_[i].latest()) front = passenger(r, *latest, local, now);
+            // Never draw a standing pedestrian through a car. The driver's
+            // perspective is supported first. Other seated views stay hidden.
+            wanted = front.has_value();
+        } else if (r.front) {
+            // Retire the seated replica before returning to on-foot movement.
+            wanted = false;
+        }
         const bool replaced = !wanted || r.key != key;
         if (replaced && (r.pin || r.entity)) r.phase = Phase::Retiring;
         if (replaced || halted_) r.spawn_wait.reset();
@@ -453,7 +518,7 @@ private:
             if (r.ghost) step_ghost(r, pose, local, now);
             else if (r.lead) step_lead(r, pose, local, now);
             else if (r.ambient) step_ambient(r, pose, local, now);
-            else if (r.phase == Phase::Active && pose) move(r, *pose, local, now);
+            else if (r.phase == Phase::Active && pose) move(r, *pose, local, now, front);
             else erase(r, local, now);
         }
         if (r.pin || r.entity || !wanted || halted_) return;
@@ -464,7 +529,8 @@ private:
         } else if (r.phase == Phase::Retiring) {
             r.phase = Phase::Active;
         }
-        if (requested_ == Mode::Wrapper && (r.phase == Phase::Failed || r.spawn_attempts >= kSpawnTries)) return;
+        if ((requested_ == Mode::Wrapper || requested_ == Mode::Ride)
+            && (r.phase == Phase::Failed || r.spawn_attempts >= kSpawnTries)) return;
         if (now < r.next_action || now < next_spawn_) return defer_spawn(r, now);
         next_spawn_slot_ = (i + 1) % remote::kSlots;
         if (is_ghost(requested_)) start_ghost(r, *pose, local, now);
@@ -939,13 +1005,15 @@ private:
         return "unconfirmed";
     }
 
-    void move(Replica& r, const Pose& pose, const LocalPlayer& local, Ms now) {
+    void move(Replica& r, const Pose& pose, const LocalPlayer& local, Ms now,
+              const std::optional<FrontSeat>& front) {
         const void* current = shvi::entity_ptr(r.ped);
         if (current != r.entity) {
             r.entity = nullptr;
             r.ped = {};
             r.initialized = false;
             r.applied.reset();
+            r.front.reset();
             r.next_action = now + kSpawnDelay;
             return failure("replica ref changed or was culled");
         }
@@ -958,10 +1026,31 @@ private:
             A::CLEAR_PED_TASKS(r.ped, false, false);
             A::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(r.ped, true);
             A::SET_ENTITY_COLLISION(r.ped, false, false, false);
-            A::FREEZE_ENTITY_POSITION(r.ped, true);
+            if (!front) A::FREEZE_ENTITY_POSITION(r.ped, true);
             r.initialized = true;
         }
+        if (front) {
+            if (!r.front) {
+                // A spawn may have finished this frame. Recheck the actual
+                // seats after initialization and before the only seat write.
+                if (shvi::entity_ptr(front->vehicle) != front->entity
+                    || !same_ref(A::GET_PED_IN_VEHICLE_SEAT(front->vehicle, -1), local.ref)
+                    || !A::IS_VEHICLE_SEAT_FREE(front->vehicle, 0)
+                    || A::IS_PED_IN_ANY_VEHICLE(r.ped, false, false, true)) {
+                    r.phase = Phase::Retiring;
+                    return;
+                }
+                A::FREEZE_ENTITY_POSITION(r.ped, false);
+                A::SET_PED_INTO_VEHICLE(r.ped, front->vehicle, 0);
+            }
+            // A successful boarding is not a failed create. Keep the retry cap
+            // on consecutive failures, including void seat calls with no readback.
+            if (front->confirmed) r.spawn_attempts = 0;
+            r.front = front;
+            return;
+        }
         apply_pose(r, pose, now);
+        if (requested_ == Mode::Ride) r.spawn_attempts = 0;
     }
 
     static void place(const Ref& ref, const Vec3& pos) {
@@ -1072,6 +1161,7 @@ private:
         r.delete_attempts = 0;
         r.delete_issued = false;
         r.applied.reset();
+        r.front.reset();
     }
 
     void publish_status(Ms now, unsigned peers = 0, std::span<const std::optional<Pose>> poses = {}) {
@@ -1096,6 +1186,15 @@ private:
             last_spawn_deferred_, last_spawn_, meet_state_, meet_tries_);
         if (size <= 0 || static_cast<std::size_t>(size) >= sizeof(data)) return;
         auto used = static_cast<std::size_t>(size);
+        if (requested_ == Mode::Ride) {
+            const auto seated = std::count_if(replicas_.begin(), replicas_.end(), [](const Replica& r) {
+                return r.front && r.front->confirmed && r.entity && r.phase == Phase::Active;
+            });
+            const auto written = std::snprintf(data + used, sizeof(data) - used,
+                "front_passenger=%u\n", static_cast<unsigned>(seated));
+            if (written <= 0 || static_cast<std::size_t>(written) >= sizeof(data) - used) return;
+            used += static_cast<std::size_t>(written);
+        }
         for (std::size_t i = 0; i < poses.size(); ++i) {
             if (!poses[i]) continue;
             const auto key = tracks_[i].key();

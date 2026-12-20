@@ -119,7 +119,7 @@ float engine_heading(float radians) {
     return wrapped < 0 ? wrapped + kFullTurn : wrapped;
 }
 
-static std::uint32_t seat(const Pose& pose) {
+std::uint32_t seat(const Pose& pose) {
     return (pose.flags >> 24) & 7u;
 }
 
@@ -195,6 +195,7 @@ std::string_view trim(std::string_view text) {
 Mode parse_mode(std::string_view text) {
     const auto setting = trim(text);
     if (setting == "on") return Mode::Wrapper;
+    if (setting == "on ride") return Mode::Ride;
     if (setting == "on ambient") return Mode::Ambient;
     if (setting == "on lead") return Mode::Lead;
     if (setting == "on lead free") return Mode::LeadFree;

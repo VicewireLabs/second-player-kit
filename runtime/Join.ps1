@@ -23,6 +23,8 @@ param(
     [switch]$IndependentPeds,
     # Test seat commands with a rebuilt client, matching plugin and dedicated relay.
     [switch]$SharedCar,
+    # Experimental driver view. Only the plugin's own passenger can board.
+    [switch]$RenderPassenger,
     # Extra layer switches, for example @{ VICTORY_TEXTURE_ROOM_PERCENT = '60' }.
     [hashtable]$More = @{}
 )
@@ -37,6 +39,11 @@ function Assert-ConfigValue([string]$Value, [string]$Label) {
     }
 }
 Assert-ConfigValue $Name 'player name'
+if ($RenderPassenger -and (-not $SharedCar -or -not $IndependentPeds)) {
+    throw 'RenderPassenger requires both -SharedCar and -IndependentPeds.'
+}
+# A default rendezvous teleport would remove the driver from their vehicle.
+if ($RenderPassenger -and -not $PSBoundParameters.ContainsKey('Meet')) { $Meet = '' }
 if ($SharedCar -and ($PrepareOnly -or -not $PSBoundParameters.ContainsKey('Relay'))) {
     throw 'SharedCar requires an explicit -Relay for a private room and cannot be used with -PrepareOnly.'
 }
@@ -93,10 +100,14 @@ if ($SharedCar) {
         throw 'SharedCar needs shared-car.sha256 from a successful kit build beside Join.ps1.'
     }
     $lines = [IO.File]::ReadAllLines($pair)
-    if ($lines.Count -ne 2 -or
+    # Older seat-only builds have two lines. Passenger placement also needs
+    # the launcher from a build that passed the native passenger replay.
+    if ($lines.Count -notin 2, 3 -or
+        ($RenderPassenger -and ($lines.Count -ne 3 -or
+            $lines[2] -ne "$((Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash) *Join.ps1")) -or
         $lines[0] -ne "$((Get-FileHash -LiteralPath $victory -Algorithm SHA256).Hash) *victory.exe" -or
         $lines[1] -ne "$((Get-FileHash -LiteralPath $plugin -Algorithm SHA256).Hash) *vicewire_remote.asi") {
-        throw 'Client and plugin must match shared-car.sha256 from the same kit build.'
+        throw 'Client, plugin and selected launcher mode must match shared-car.sha256 from the same kit build.'
     }
 }
 $meetFile = Join-Path $Game 'shvi\remote_meet.txt'
@@ -121,7 +132,7 @@ if ($IndependentPeds -and -not $PrepareOnly) {
         }
     }
     if (-not $keys.Count) { throw 'The remote_models.txt allowlist is empty.' }
-    $pluginMode = 'on'
+    $pluginMode = if ($RenderPassenger) { 'on ride' } else { 'on' }
     $ghost = 'ghost = off'
 }
 

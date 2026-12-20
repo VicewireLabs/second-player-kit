@@ -32,6 +32,10 @@ if ($PrepareOnly) {
     if (-not (Test-Path "$base/friend.cfg")) { throw 'Missing temporary config' }
     $independent = Test-Path "$base/independent"
     $expected = if ($independent) { 'on' } else { 'on ghost' }
+    if (Test-Path "$base/expect-passenger") {
+        $expected = 'on ride'
+        if (Test-Path "$base/game/shvi/remote_meet.txt") { throw 'Unexpected rendezvous' }
+    }
     $setting = if ($independent) { 'ghost = off' } else { 'ghost = on' }
     $config = Get-Content "$base/friend.cfg"
     $shared = Test-Path "$base/expect-car"
@@ -65,6 +69,7 @@ $ErrorActionPreference = 'Stop'
 function Get-FileHash { param($LiteralPath, $Algorithm)
     if ($LiteralPath.EndsWith('victory.exe')) { return @{ Hash = 'A' * 64 } }
     if ($LiteralPath.EndsWith('vicewire_remote.asi')) { return @{ Hash = 'B' * 64 } }
+    if ($LiteralPath.EndsWith('Join.ps1')) { return @{ Hash = 'D' * 64 } }
     @{ Hash = '4cf36d398780c4bc669eb61cebbcdf2d92eb7c75423119fa1d4561264198f4f7' }
 }
 function Get-Process { param($Name, $ErrorAction) }
@@ -111,6 +116,46 @@ try { & "$PSScriptRoot/Join.ps1" @options } catch { Write-Output $_.Exception.Me
             self.assertNotIn("test-only-room", result.stdout + result.stderr)
             self.assertFalse((self.root / "friend.cfg").exists())
             self.assertFalse((self.game / "shvi/remote.txt").exists())
+
+    def test_passenger_requires_rebuilt_pair_and_independent_replica(self):
+        for flags in ({}, {"SharedCar": True}, {"IndependentPeds": True}):
+            result = self.run_join({"RenderPassenger": True, **flags})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("requires both", result.stdout)
+        flags = {"SharedCar": True, "IndependentPeds": True, "RenderPassenger": True}
+        result = self.run_join(flags)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("shared-car.sha256", result.stdout)
+        (self.root / "shared-car.sha256").write_text(
+            "a" * 64 + " *victory.exe\n" + "b" * 64 + " *vicewire_remote.asi\n")
+        result = self.run_join(flags)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("shared-car.sha256", result.stdout)
+        (self.root / "shared-car.sha256").write_text(
+            "a" * 64 + " *victory.exe\n" + "b" * 64 + " *vicewire_remote.asi\n"
+            + "d" * 64 + " *Join.ps1\n")
+        result = self.run_join(flags)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("remote_models.txt", result.stdout)
+        self.assertFalse((self.root / "invoked").exists())
+        (self.game / "shvi/remote_models.txt").write_text("0x6B13B6B43F959856\n")
+        for marker in ("expect-passenger", "independent", "expect-car"):
+            (self.root / marker).touch()
+        mode = self.game / "shvi/remote.txt"
+        mode.write_bytes(b"off\r\n")
+        meet = self.game / "shvi/remote_meet.txt"
+        meet.write_bytes(b"42 24 12")
+        result = self.run_join(dict(flags, CheckOnly=True, CodeFile=""))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse((self.root / "invoked").exists())
+        for fail in (False, True):
+            if fail:
+                (self.root / "fail").touch()
+            result = self.run_join(flags)
+            self.assertEqual(result.returncode, int(fail), result.stdout + result.stderr)
+            self.assertEqual(mode.read_bytes(), b"off\r\n")
+            self.assertEqual(meet.read_bytes(), b"42 24 12")
+            self.assertFalse((self.root / "friend.cfg").exists())
 
     def test_check_only_is_non_mutating(self):
         result = self.run_join({"CheckOnly": True})

@@ -187,6 +187,8 @@ void lifetimes() {
 
 void settings() {
     CHECK(parse_mode(" on\r\n") == Mode::Wrapper);
+    CHECK(parse_mode("on ride\n") == Mode::Ride);
+    CHECK(parse_mode("on ride extra") == Mode::Off);
     CHECK(parse_mode("") == Mode::Off && parse_mode("off") == Mode::Off && parse_mode("only") == Mode::Off);
     const auto list = parse_models("# one\r\n 0x6B13B6B43F959856 # comment\n0x1000000000000000\n");
     CHECK(list && list->size == 2 && list->keys[0] == 0x6B13B6B43F959856ULL);
