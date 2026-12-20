@@ -210,6 +210,7 @@ Mode parse_mode(std::string_view text) {
     if (setting == "on") return Mode::Wrapper;
     if (setting == "on ride") return Mode::Ride;
     if (setting == "on follow") return Mode::Follow;
+    if (setting == "on gaits") return Mode::Gaits;
     if (setting == "on ambient") return Mode::Ambient;
     if (setting == "on lead") return Mode::Lead;
     if (setting == "on lead free") return Mode::LeadFree;

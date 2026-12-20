@@ -28,6 +28,12 @@ target_compile_options(remote_runtime_tests PRIVATE /W4)
 add_test(NAME remote_runtime COMMAND remote_runtime_tests)
 add_test(NAME passenger_runtime COMMAND remote_runtime_tests --passenger)
 add_test(NAME driver_runtime COMMAND remote_runtime_tests --driver)
+add_test(NAME gait_runtime COMMAND remote_runtime_tests --gaits)
+
+add_executable(gait_profile_tests gait_profile_tests.cpp)
+target_compile_features(gait_profile_tests PRIVATE cxx_std_20)
+target_compile_options(gait_profile_tests PRIVATE /W4)
+add_test(NAME gait_profile COMMAND gait_profile_tests)
 
 add_executable(ride_follow_tests ride_follow_tests.cpp remote_state.cpp)
 target_compile_features(ride_follow_tests PRIVATE cxx_std_20)

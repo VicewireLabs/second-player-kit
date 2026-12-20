@@ -73,7 +73,7 @@ private:
 };
 
 std::string_view trim(std::string_view text);
-enum class Mode { Off, Wrapper, Ambient, Lead, LeadFree, Ghost, GhostLead, Ride, Follow };
+enum class Mode { Off, Wrapper, Ambient, Lead, LeadFree, Ghost, GhostLead, Ride, Follow, Gaits };
 Mode parse_mode(std::string_view text);
 
 // Candidate mailbox extension. Only the local equipped key is sampled today.

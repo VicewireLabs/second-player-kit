@@ -82,6 +82,7 @@ def verify_rust(fox, out):
             run(replay, Path(scratch) / (role + ".vwr"), cwd=scratch)
             run(replay, "--ride", Path(scratch) / (role + ".vwr"), cwd=scratch)
             run(replay, "--follow", Path(scratch) / (role + ".vwr"), cwd=scratch)
+            run(replay, "--gaits", Path(scratch) / (role + ".vwr"), cwd=scratch)
         run("cargo", "build", "--release", *flags, "--features", "victory/mp",
             "-p", "victory", "-p", "g6mp-relay", "--jobs", "6", cwd=source, env=env)
 

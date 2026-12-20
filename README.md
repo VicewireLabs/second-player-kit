@@ -159,3 +159,24 @@ seats before stopping.
 Windows tests replay two native network clients through a mock game
 interface. In-game placement, motion, seat changes and animation still
 need verification.
+
+### On-foot movement test
+
+Run this separately from the vehicle tests. With the same matched build
+and local model allowlist, use `-IndependentPeds -TestGaits` with an explicit
+private `-Relay`. Start with `-CheckOnly`. Omit the seat options and `-Meet`.
+The normal launcher modes leave this experiment off.
+
+With a peer connected on an authorized installation, stand still, walk and
+run steadily in turn. Avoid sprinting. Each PC learns three movement values
+from its own character. It skips vehicles and ambiguous readings. Calibration
+stays in memory and resets when the local character changes. If stable,
+ordered values are unavailable, the plugin continues to place the replica
+without requesting a movement blend.
+
+Look for `gaits_ready=1` in `remote_status.txt`. Have the other player
+alternate between walking, running and stopping. `gait_requests` counts
+requests for plugin-owned replicas. `gait_matches` and `gait_mismatches`
+count what the interface reports back. Three consecutive mismatches suspend
+requests for that replica. Watch both characters to check whether the legs
+actually move and stop in sync. A matching value alone cannot verify this.

@@ -36,6 +36,10 @@ if ($PrepareOnly) {
         $expected = if (Test-Path "$base/expect-follow") { 'on follow' } else { 'on ride' }
         if (Test-Path "$base/game/shvi/remote_meet.txt") { throw 'Unexpected rendezvous' }
     }
+    if (Test-Path "$base/expect-gaits") {
+        $expected = 'on gaits'
+        if (Test-Path "$base/game/shvi/remote_meet.txt") { throw 'Unexpected gait rendezvous' }
+    }
     $setting = if ($independent) { 'ghost = off' } else { 'ghost = on' }
     $config = Get-Content "$base/friend.cfg"
     $shared = Test-Path "$base/expect-car"
@@ -183,6 +187,87 @@ try { & "$PSScriptRoot/Join.ps1" @options } catch { Write-Output $_.Exception.Me
         self.assertEqual(mode.read_bytes(), b"off\r\n")
         self.assertEqual(meet.read_bytes(), b"42 24 12")
         self.assertFalse((self.root / "friend.cfg").exists())
+
+    def test_gaits_rejects_invalid_mode_combinations_before_changes(self):
+        for extra in ({"IndependentPeds": False}, {"Relay": None},
+                      {"SharedCar": True}, {"PrepareOnly": True},
+                      {"RenderPassenger": True}, {"FollowDriver": True},
+                      {"Meet": "10 20 3"}, {"Meet": " "}):
+            with self.subTest(extra=extra):
+                result = self.run_join({"TestGaits": True, "IndependentPeds": True,
+                                        "CheckOnly": True, "CodeFile": "missing", **extra})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("TestGaits requires", result.stdout)
+                self.assertFalse((self.root / "invoked").exists())
+                self.assertFalse((self.root / "friend.cfg").exists())
+                self.assertFalse((self.game / "shvi/remote.txt").exists())
+                self.assertFalse((self.game / "shvi/remote_meet.txt").exists())
+
+    def test_gaits_checks_exact_three_file_match_before_code(self):
+        stamp = self.root / "shared-car.sha256"
+        good = ("a" * 64 + " *victory.exe\n" + "b" * 64 + " *vicewire_remote.asi\n"
+                + "d" * 64 + " *Join.ps1\n")
+        models = self.game / "shvi/remote_models.txt"
+        models.write_text("0x6B13B6B43F959856\n")
+        options = {"TestGaits": True, "IndependentPeds": True,
+                   "CheckOnly": True, "CodeFile": "missing"}
+        for entry in (None, "", "\n".join(good.splitlines()[:2]) + "\n",
+                      good.replace("a" * 64, "c" * 64),
+                      good.replace("b" * 64, "c" * 64),
+                      good.replace("d" * 64, "c" * 64), good + good):
+            with self.subTest(entry=entry):
+                if entry is not None:
+                    stamp.write_text(entry)
+                result = self.run_join(options)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("shared-car.sha256", result.stdout)
+                self.assertFalse((self.root / "invoked").exists())
+                self.assertFalse((self.root / "friend.cfg").exists())
+        stamp.write_text(good)
+        models.unlink()
+        result = self.run_join(options)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("remote_models.txt", result.stdout)
+        models.write_text("0x6B13B6B43F959856\n")
+        checked = dict(options, CodeFile="")
+        result = self.run_join(checked)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        before = self.snapshot()
+        result = self.run_join(checked)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.snapshot(), before)
+        self.assertFalse((self.root / "invoked").exists())
+
+    def test_gaits_stub_join_has_no_shared_car_or_rendezvous_and_restores_settings(self):
+        (self.root / "shared-car.sha256").write_text(
+            "a" * 64 + " *victory.exe\n" + "b" * 64 + " *vicewire_remote.asi\n"
+            + "d" * 64 + " *Join.ps1\n")
+        models = self.game / "shvi/remote_models.txt"
+        original_models = b"0x6B13B6B43F959856\r\n"
+        models.write_bytes(original_models)
+        for marker in ("expect-gaits", "independent"):
+            (self.root / marker).touch()
+        mode = self.game / "shvi/remote.txt"
+        meet = self.game / "shvi/remote_meet.txt"
+        mode.write_bytes(b"off\r\n")
+        meet.write_bytes(b"42 24 12")
+        for fail in (False, True):
+            for explicit_meet in (False, True):
+                with self.subTest(fail=fail, explicit_meet=explicit_meet):
+                    (self.root / "invoked").unlink(missing_ok=True)
+                    if fail:
+                        (self.root / "fail").touch()
+                    flags = {"TestGaits": True, "IndependentPeds": True}
+                    if explicit_meet:
+                        flags["Meet"] = ""
+                    result = self.run_join(flags)
+                    self.assertEqual(result.returncode, int(fail), result.stdout + result.stderr)
+                    self.assertTrue((self.root / "invoked").exists())
+                    self.assertNotIn("test-only-room", result.stdout + result.stderr)
+                    self.assertEqual(mode.read_bytes(), b"off\r\n")
+                    self.assertEqual(meet.read_bytes(), b"42 24 12")
+                    self.assertEqual(models.read_bytes(), original_models)
+                    self.assertFalse((self.root / "friend.cfg").exists())
 
     def test_check_only_is_non_mutating(self):
         result = self.run_join({"CheckOnly": True})

@@ -1,5 +1,6 @@
 #include "remote_state.hpp"
 #include "ride_follow.hpp"
+#include "gait_profile.hpp"
 
 #include <shvi/natives_full.hpp>
 #include <windows.h>
@@ -250,6 +251,13 @@ struct FrontSeat {
     int local_seat() const { return remote_driver() ? 0 : -1; }
 };
 
+struct GaitRequest {
+    remote::Gait gait = remote::Gait::Idle;
+    std::optional<float> requested;
+    Ms next_read = 0;
+    unsigned mismatches = 0;
+};
+
 struct Replica {
     Key key{};
     Phase phase = Phase::Active;
@@ -274,6 +282,7 @@ struct Replica {
     std::optional<Pose> applied;
     std::optional<FrontSeat> front;
     bool applying_speed = false;
+    GaitRequest blend;
     std::optional<AmbientLease> ambient;
     // The other lead character stands in for this peer. `ambient` then holds where he was parked.
     bool lead = false;
@@ -329,6 +338,7 @@ public:
             has_entities |= replicas_[i].entity != nullptr || replicas_[i].pin != 0;
         }
         const auto local = (peers || has_entities) ? player() : LocalPlayer{};
+        if (ready_ && requested_ == Mode::Gaits && peers) learn_gaits(local, now);
         const auto first_slot = next_spawn_slot_;
         for (std::size_t offset = 0; offset < remote::kSlots; ++offset) {
             const auto i = (first_slot + offset) % remote::kSlots;
@@ -367,6 +377,9 @@ private:
 
     void set_requested(Mode requested) {
         requested_ = requested;
+        gaits_ = {};
+        gait_source_ = nullptr;
+        next_gait_sample_ = 0;
         for (auto& r : replicas_) {
             if (r.entity || r.pin) r.phase = Phase::Retiring;
             r.spawn_wait.reset();
@@ -425,6 +438,14 @@ private:
             has_equipped_outfit_ = shvi::native_exists(kEquippedOutfit);
         } else if (!check_natives(wrapper)) {
             return;
+        }
+        if (requested == Mode::Gaits) {
+            constexpr const char* gait[] = {
+                "IS_PED_HUMAN", "IS_ENTITY_DEAD", "IS_PED_IN_ANY_VEHICLE", "IS_PED_STILL",
+                "IS_PED_WALKING", "IS_PED_RUNNING", "IS_PED_SPRINTING",
+                "GET_PED_DESIRED_MOVE_BLEND_RATIO", "SET_PED_DESIRED_MOVE_BLEND_RATIO",
+            };
+            if (!check_natives(gait)) return;
         }
         if (ride_mode(requested)) {
             constexpr const char* ride[] = {
@@ -538,6 +559,10 @@ private:
         bool wanted = pose && local.position_valid && remote::plausible_position(pose->pos)
             && remote::distance_squared(pose->pos, local.pos) <= radius * radius;
         std::optional<FrontSeat> front;
+        if (wanted && requested_ == Mode::Gaits) {
+            const auto* latest = tracks_[i].latest();
+            wanted = latest && !remote::seat(latest->pose) && !remote::seat(*pose);
+        }
         if (wanted && ride_mode(requested_) && remote::seat(*pose)) {
             if (const auto* latest = tracks_[i].latest()) front = seat_candidate(r, *latest, local, now);
             // Never draw a standing pedestrian through a car.
@@ -565,7 +590,7 @@ private:
         } else if (r.phase == Phase::Retiring) {
             r.phase = Phase::Active;
         }
-        if ((requested_ == Mode::Wrapper || ride_mode(requested_))
+        if ((requested_ == Mode::Wrapper || requested_ == Mode::Gaits || ride_mode(requested_))
             && (r.phase == Phase::Failed || r.spawn_attempts >= kSpawnTries)) return;
         if (now < r.next_action || now < next_spawn_) return defer_spawn(r, now);
         next_spawn_slot_ = (i + 1) % remote::kSlots;
@@ -581,6 +606,58 @@ private:
     bool on_foot_human(const Ref& ref) const {
         return A::DOES_ENTITY_EXIST(ref) && A::IS_ENTITY_A_PED(ref) && A::IS_PED_HUMAN(ref) && !A::IS_ENTITY_DEAD(ref)
             && !A::IS_PED_IN_ANY_VEHICLE(ref, false, false, true);
+    }
+
+    // Only read the local character. A new character needs its own measurements.
+    // No animation IDs, blend ratios or task names come from a network peer.
+    void learn_gaits(const LocalPlayer& local, Ms now) {
+        if (gait_source_ != local.entity || !same_ref(gait_ref_, local.ref)) {
+            if (gait_source_) {
+                for (auto& r : replicas_) if (r.entity || r.pin) r.phase = Phase::Retiring;
+            }
+            gait_source_ = local.entity;
+            gait_ref_ = local.ref;
+            gaits_ = {};
+            next_gait_sample_ = 0;
+        }
+        if (gaits_.ready() || now < next_gait_sample_) return;
+        next_gait_sample_ = now + 50;
+        if (!local.position_valid || !on_foot_human(local.ref) || A::IS_PED_SPRINTING(local.ref))
+            return gaits_.interrupt();
+        const bool idle = A::IS_PED_STILL(local.ref);
+        const bool walk = A::IS_PED_WALKING(local.ref);
+        const bool run = A::IS_PED_RUNNING(local.ref);
+        if (idle + walk + run != 1) return gaits_.interrupt();
+        const auto gait = idle ? remote::Gait::Idle : walk ? remote::Gait::Walk : remote::Gait::Run;
+        gaits_.observe(gait, A::GET_PED_DESIRED_MOVE_BLEND_RATIO(local.ref), now);
+    }
+
+    void request_gait(Replica& r, const Pose& pose, Ms now) {
+        auto& request = r.blend;
+        if (!gaits_.ready() || request.mismatches >= 3) return;
+        const auto gait = std::hypot(pose.vel[0], pose.vel[1]) > 12.f || std::abs(pose.vel[2]) > 3.f
+            ? remote::Gait::Idle : remote::requested_gait(pose, request.gait);
+        const auto ratio = gaits_.ratio(gait);
+        if (!ratio) return;
+        if (request.requested && gait == request.gait) {
+            if (now < request.next_read) return;
+            // This checks the requested value only. It cannot establish that
+            // the engine played a visible animation on the frozen replica.
+            const float read = A::GET_PED_DESIRED_MOVE_BLEND_RATIO(r.ped);
+            if (std::isfinite(read) && std::abs(read - *request.requested) <= 0.02f) {
+                ++gait_matches_;
+                request.mismatches = 0;
+                request.next_read = now + 500;
+                return;
+            }
+            ++gait_mismatches_;
+            if (++request.mismatches >= 3) return failure("replica gait readback mismatch");
+        }
+        A::SET_PED_DESIRED_MOVE_BLEND_RATIO(r.ped, *ratio);
+        request.gait = gait;
+        request.requested = ratio;
+        request.next_read = now + 100;
+        ++gait_requests_;
     }
 
     // Choose one character for the layer's ghost: the other lead ("on ghost lead") or the walking pedestrian
@@ -931,6 +1008,7 @@ private:
         if (!is_replica(ref, entity, local) || entity_model(ref) != r.model || !ref_available(ref, entity)) return false;
         r.ped = ref;
         r.entity = entity;
+        r.blend = {};
         r.next_action = 0;
         ++creates_;
         return true;
@@ -1102,6 +1180,10 @@ private:
             r.phase = Phase::Failed;
             return failure("replica identity check failed");
         }
+        if (requested_ == Mode::Gaits && !on_foot_human(r.ped)) {
+            r.phase = Phase::Retiring;
+            return;
+        }
         if (!r.initialized) {
             A::SET_ENTITY_INVINCIBLE(r.ped, true);
             A::CLEAR_PED_TASKS(r.ped, false, false);
@@ -1134,7 +1216,8 @@ private:
             return;
         }
         apply_pose(r, pose, now);
-        if (ride_mode(requested_)) r.spawn_attempts = 0;
+        if (requested_ == Mode::Gaits) request_gait(r, pose, now);
+        if (ride_mode(requested_) || requested_ == Mode::Gaits) r.spawn_attempts = 0;
     }
 
     static void place(const Ref& ref, const Vec3& pos) {
@@ -1273,6 +1356,14 @@ private:
             last_spawn_deferred_, last_spawn_, meet_state_, meet_tries_);
         if (size <= 0 || static_cast<std::size_t>(size) >= sizeof(data)) return;
         auto used = static_cast<std::size_t>(size);
+        if (requested_ == Mode::Gaits) {
+            const auto written = std::snprintf(data + used, sizeof(data) - used,
+                "gaits_ready=%d\ngait_requests=%llu\ngait_matches=%llu\ngait_mismatches=%llu\n",
+                gaits_.ready() ? 1 : 0, static_cast<unsigned long long>(gait_requests_),
+                static_cast<unsigned long long>(gait_matches_), static_cast<unsigned long long>(gait_mismatches_));
+            if (written <= 0 || static_cast<std::size_t>(written) >= sizeof(data) - used) return;
+            used += static_cast<std::size_t>(written);
+        }
         if (ride_mode(requested_)) {
             unsigned drivers = 0, passengers = 0;
             for (const auto& r : replicas_) {
@@ -1345,6 +1436,11 @@ private:
     Model model_ = 0;
     std::uint64_t creates_ = 0, deletes_ = 0, failures_ = 0, spawn_calls_ = 0;
     std::uint64_t follow_updates_ = 0;
+    remote::GaitProfile gaits_;
+    Ref gait_ref_{};
+    const void* gait_source_ = nullptr;
+    Ms next_gait_sample_ = 0;
+    std::uint64_t gait_requests_ = 0, gait_matches_ = 0, gait_mismatches_ = 0;
     const char* last_failure_ = "none";
     char last_spawn_deferred_[96] = "none";
     char last_spawn_[512] = "none";

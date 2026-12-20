@@ -23,6 +23,10 @@ unsigned seat_calls = 0;
 bool seated_test = false;
 Vec3 driven_at{};
 bool missing_seat_native = false;
+bool gait_test = false, missing_blend_native = false, reject_blend = false;
+int observed_gait = 0;
+constexpr float observed_ratios[]{0.05f, 1.24f, 2.36f};
+unsigned blend_writes = 0, local_reads = 0, blend_reads = 0;
 bool follow_test = false, mission = false, grounded = true, driveable = true;
 int passenger_capacity = 1;
 float car_speed = 0, car_heading = 0;
@@ -35,6 +39,7 @@ constexpr auto hash = shvi::sdk::EngineHash;
 struct MockPed {
     TaskResult task{};
     bool live = false;
+    float blend = -1;
 };
 std::array<MockPed, 32> peds;
 std::array<bool, peds.size() + 1> active_pins{};
@@ -119,8 +124,41 @@ std::uint64_t* call() {
         ret[0] = !same_ref(ped, kVehicle);
         break;
     case hash("IS_PED_IN_ANY_VEHICLE"):
-        CHECK(seated_test && argc == 5);
+        CHECK((seated_test || gait_test) && argc == 5);
         ret[0] = vehicle_present && (same_ref(ped, kLocal) || same_ref(ped, front));
+        break;
+    case hash("IS_ENTITY_DEAD"):
+    case hash("IS_PED_HUMAN"):
+        CHECK(gait_test && argc == 2 && entity(&ped));
+        ret[0] = native_name == hash("IS_PED_HUMAN");
+        break;
+    case hash("IS_PED_STILL"):
+    case hash("IS_PED_WALKING"):
+    case hash("IS_PED_RUNNING"):
+    case hash("IS_PED_SPRINTING"):
+        CHECK(gait_test && argc == 2 && same_ref(ped, kLocal));
+        ret[0] = (native_name == hash("IS_PED_STILL") && observed_gait == 0)
+            || (native_name == hash("IS_PED_WALKING") && observed_gait == 1)
+            || (native_name == hash("IS_PED_RUNNING") && observed_gait == 2)
+            || (native_name == hash("IS_PED_SPRINTING") && observed_gait == 3);
+        break;
+    case hash("GET_PED_DESIRED_MOVE_BLEND_RATIO"):
+        CHECK(gait_test && argc == 2 && entity(&ped));
+        if (same_ref(ped, kLocal)) {
+            CHECK(observed_gait >= 0 && observed_gait <= 2 && !vehicle_present);
+            ++local_reads;
+            ret[0] = shvi_f2u(observed_ratios[observed_gait]);
+        } else {
+            CHECK(mock_ped(ped) && mock_ped(ped)->live);
+            ++blend_reads;
+            ret[0] = shvi_f2u(mock_ped(ped)->blend);
+        }
+        break;
+    case hash("SET_PED_DESIRED_MOVE_BLEND_RATIO"):
+        CHECK(gait_test && argc == 3 && mock_ped(ped) && mock_ped(ped)->live);
+        CHECK(!same_ref(ped, front) && !same_ref(ped, kLocal));
+        if (!reject_blend) mock_ped(ped)->blend = unpack_float(args[2]);
+        ++blend_writes;
         break;
     case hash("GET_VEHICLE_PED_IS_USING"):
         CHECK(seated_test && same_ref(ped, kLocal) && argc == 3 && !args[2]);
@@ -282,6 +320,7 @@ shvi_api mock_api() {
     api.script_wait = [](std::uint32_t) { CHECK(false); };
     api.native_exists = [](std::uint64_t name) {
         ++native_lookups;
+        if (missing_blend_native && name == hash("SET_PED_DESIRED_MOVE_BLEND_RATIO")) return 0;
         return missing_seat_native && name == hash("SET_PED_INTO_VEHICLE") ? 0 : 1;
     };
     api.native_init = init;
@@ -862,12 +901,14 @@ void test_slot_reuse(const fs::path& dir) {
 // Replay only the synthetic loopback fixture produced by the Rust workers.
 // The copied bytes go through the actual Windows mapping and script tick.
 void replay_worker(const shvi_api& api, const fs::path& dir, const fs::path& file,
-                   bool ride = false, bool follow = false) {
+                   Mode mode = Mode::Wrapper) {
     replaying = true;
+    const bool ride = ride_mode(mode), follow = mode == Mode::Follow;
+    gait_test = mode == Mode::Gaits;
     seated_test = ride;
     follow_test = follow;
     load_mock(api, kXboxBuild);
-    std::ofstream(dir / "remote.txt") << (follow ? "on follow\n" : ride ? "on ride\n" : "on\n");
+    std::ofstream(dir / "remote.txt") << (gait_test ? "on gaits\n" : follow ? "on follow\n" : ride ? "on ride\n" : "on\n");
     std::ofstream(dir / "remote_models.txt") << "0x6B13B6B43F959856\n";
     TestPublisher writer;
     Runtime runtime(dir, true);
@@ -878,6 +919,7 @@ void replay_worker(const shvi_api& api, const fs::path& dir, const fs::path& fil
     unsigned frames = 0;
     const bool first_driver = file.filename() == "driver.vwr";
     bool paired = false, swapped = false, cleared = false, resumed = false;
+    Ms calibration_start = 0;
     unsigned seated_frames = 0;
     Ms previous_tick = 0;
     float travelled = 0;
@@ -899,6 +941,16 @@ void replay_worker(const shvi_api& api, const fs::path& dir, const fs::path& fil
         const auto revision = live ? ((live->pose.flags >> 8) & 0xffffu) : 0;
         const bool local_driver = revision == (first_driver ? 2u : 3u);
         const bool local_passenger = follow && revision == (first_driver ? 3u : 2u);
+        if (gait_test) {
+            // Only the local character's calibration is synthetic here.
+            // The remote gait comes from the reconnecting worker's velocity.
+            observed_gait = -1;
+            if (cleared && live && revision == 0) {
+                if (!calibration_start) calibration_start = now;
+                const auto elapsed = now - calibration_start;
+                observed_gait = elapsed < 600 ? 0 : elapsed < 1200 ? 1 : 2;
+            }
+        }
         if (follow) {
             // Simulate manual seat selection only after the old replica has
             // left. Only the first local passenger frame sets an initial car
@@ -945,7 +997,7 @@ void replay_worker(const shvi_api& api, const fs::path& dir, const fs::path& fil
         }
         if (!live) {
             if (swapped) {
-                CHECK(deletes >= 1);
+                CHECK(gait_test ? starts == deletes : deletes >= 1);
                 cleared = true;
             }
             continue;
@@ -961,7 +1013,7 @@ void replay_worker(const shvi_api& api, const fs::path& dir, const fs::path& fil
             CHECK(paired && role == (first_driver ? "driver" : "passenger"));
             swapped = true;
         } else if (cleared && epoch == 0 && role == "walk") {
-            CHECK(generation > initial_generation && (ride || starts == 2));
+            CHECK(generation > initial_generation && (ride || gait_test || starts == 2));
             resumed = true;
         }
     }
@@ -975,6 +1027,12 @@ void replay_worker(const shvi_api& api, const fs::path& dir, const fs::path& fil
         CHECK(travelled > 1.f && car_speed == 0);
         std::cout << "Passenger-side replay: " << steering_calls << " updates, "
                   << travelled << " m simulated motion, stopped at " << car_speed << " m/s\n";
+    }
+    else if (gait_test) {
+        CHECK(starts > 0 && !seat_calls && blend_writes && blend_reads && local_reads >= 9);
+        CHECK(peds[starts - 1].blend == observed_ratios[1]);
+        std::cout << "On-foot replay: local samples=" << local_reads << ", requests=" << blend_writes
+                  << ", mock readbacks=" << blend_reads << ", walking after reconnect\n";
     }
     else if (ride) CHECK(seat_calls == 1 && seated_frames >= 2 && !front.lo);
     else CHECK(starts == 2 && !seat_calls);
@@ -1077,6 +1135,73 @@ void test_front_seat(const shvi_api& api, const fs::path& dir) {
     runtime.frame(6150);
     CHECK(!front.lo && deletes == 6 && pins == unpins && moves == 0);
     std::cout << "Front seat ownership, occupancy, readback, stale pair, handoff and leave passed\n";
+}
+
+void test_gaits(const shvi_api& api, const fs::path& dir) {
+    gait_test = true;
+    load_mock(api, kXboxBuild);
+    std::ofstream(dir / "remote_models.txt") << "0x6B13B6B43F959856\n";
+    std::ofstream(dir / "remote.txt") << "on gaits\n";
+    TestPublisher writer;
+    constexpr Key first{3, 4}, second{5, 6};
+    missing_blend_native = true;
+    {
+        Runtime blocked(dir, true);
+        writer.record(0, remote::Kind::Pose, first, 500);
+        blocked.frame(500);
+        CHECK(status_at(dir).find("mode=blocked\n") != std::string::npos && !starts);
+    }
+    missing_blend_native = false;
+    Runtime runtime(dir, true);
+    Ms now = 1000;
+    auto frames = [&](int gait, unsigned n, float speed, bool both = false) {
+        observed_gait = gait;
+        for (unsigned i = 0; i < n; ++i) {
+            writer.record(0, remote::Kind::Pose, first, now, 0, 1, speed);
+            if (both) writer.record(1, remote::Kind::Pose, second, now, 0, 1, 4.5f);
+            const auto before = starts;
+            runtime.frame(now);
+            if (starts != before) {
+                complete(before, {10 + before, 3});
+                runtime.frame(now);
+            }
+            now += 50;
+        }
+    };
+    vehicle_present = true;
+    frames(2, 5, 1.5f);
+    vehicle_present = false;
+    frames(3, 5, 1.5f);
+    CHECK(local_reads == 0 && !blend_writes);
+    frames(0, 6, 1.5f);
+    frames(1, 6, 1.5f);
+    CHECK(!blend_writes && !blend_reads);
+    frames(2, 8, 1.5f, true);
+    CHECK(starts == 2 && local_reads >= 9 && blend_reads >= 2);
+    CHECK(peds[0].blend == observed_ratios[1] && peds[1].blend == observed_ratios[2]);
+    const auto calibrated = local_reads;
+    const auto writes = blend_writes;
+    frames(0, 4, 1.5f, true);
+    CHECK(local_reads == calibrated && blend_writes == writes);
+    frames(0, 5, 0.f, true);
+    CHECK(peds[0].blend == observed_ratios[0] && peds[1].blend == observed_ratios[2]);
+    runtime.frame(now + 300);
+    CHECK(peds[1].blend == observed_ratios[0]);
+    now += 350;
+    reject_blend = true;
+    const auto prior = blend_writes;
+    frames(0, 28, 4.f);
+    CHECK(blend_writes > prior && blend_writes <= prior + 3);
+    CHECK(status_at(dir).find("gaits_ready=1\n") != std::string::npos);
+    CHECK(status_at(dir).find("gait_mismatches=3\n") != std::string::npos);
+    const auto held = blend_writes;
+    writer.record(0, remote::Kind::Pose, first, now, 0, 1u << 24, 4.f);
+    runtime.frame(now);
+    CHECK(deletes == 1 && blend_writes == held);
+    writer.record(1, remote::Kind::Left, second, now + 50);
+    runtime.frame(now + 50);
+    CHECK(deletes == 2 && pins == unpins && blend_writes == held);
+    std::cout << "Measured local gaits, independent remote requests, idle, readback and seat guards passed\n";
 }
 
 void test_driver(const shvi_api& api, const fs::path& dir) {
@@ -1217,6 +1342,10 @@ int wmain(int count, wchar_t** values) {
     const auto dir = fs::current_path() / (L"mock-shvi-" + std::to_wstring(GetCurrentProcessId())
         + L"-" + std::to_wstring(GetTickCount64()));
     CHECK(fs::create_directory(dir));
+    if (count == 2 && std::wstring_view(values[1]) == L"--gaits") {
+        test_gaits(api, dir);
+        return 0;
+    }
     if (count == 2 && std::wstring_view(values[1]) == L"--driver") {
         test_driver(api, dir);
         return 0;
@@ -1226,11 +1355,15 @@ int wmain(int count, wchar_t** values) {
         return 0;
     }
     if (count == 3 && std::wstring_view(values[1]) == L"--ride") {
-        replay_worker(api, dir, values[2], true);
+        replay_worker(api, dir, values[2], Mode::Ride);
         return 0;
     }
     if (count == 3 && std::wstring_view(values[1]) == L"--follow") {
-        replay_worker(api, dir, values[2], true, true);
+        replay_worker(api, dir, values[2], Mode::Follow);
+        return 0;
+    }
+    if (count == 3 && std::wstring_view(values[1]) == L"--gaits") {
+        replay_worker(api, dir, values[2], Mode::Gaits);
         return 0;
     }
     if (count == 2) {

@@ -21,6 +21,8 @@ param(
     [switch]$CheckOnly,
     # Use one plugin-owned replica per peer. Requires a local model allowlist.
     [switch]$IndependentPeds,
+    # Opt-in on-foot animation test with the matching local three-file build.
+    [switch]$TestGaits,
     # Test seat commands with a rebuilt client, matching plugin and dedicated relay.
     [switch]$SharedCar,
     # Experimental driver view. Only the plugin's own passenger can board.
@@ -41,6 +43,12 @@ function Assert-ConfigValue([string]$Value, [string]$Label) {
     }
 }
 Assert-ConfigValue $Name 'player name'
+if ($TestGaits -and (-not $IndependentPeds -or -not $PSBoundParameters.ContainsKey('Relay') -or
+    $SharedCar -or $PrepareOnly -or $RenderPassenger -or $FollowDriver -or
+    ($PSBoundParameters.ContainsKey('Meet') -and $Meet))) {
+    throw 'TestGaits requires -IndependentPeds and an explicit -Relay. It cannot use SharedCar, PrepareOnly, RenderPassenger, FollowDriver or a nonempty -Meet.'
+}
+if ($TestGaits -and -not $PSBoundParameters.ContainsKey('Meet')) { $Meet = '' }
 if ($FollowDriver -and (-not $RenderPassenger -or ($PSBoundParameters.ContainsKey('Meet') -and $Meet))) {
     throw 'FollowDriver requires -RenderPassenger and cannot use an automatic meeting point.'
 }
@@ -96,19 +104,20 @@ if ((Get-FileHash -LiteralPath $natives -Algorithm SHA256).Hash -ne $want) {
     throw "The native table $natives is not the kit's. Back it up and copy the kit's shvi\natives\1794606036.json over it."
 }
 if (Get-Process victory -ErrorAction SilentlyContinue) { throw 'A game is already running. Close it first.' }
-if ($SharedCar) {
+if ($SharedCar -or $TestGaits) {
     # The older bundled client rejects the shared_car option. Match both
     # fixed paths to the same local test build before prompting for a code.
     $pair = Join-Path $root 'shared-car.sha256'
     $stamp = Get-Item -LiteralPath $pair -Force -ErrorAction SilentlyContinue
     if (-not $stamp -or $stamp.PSIsContainer -or $stamp.LinkType -or $stamp.Length -gt 256) {
+        if ($TestGaits) { throw 'TestGaits needs shared-car.sha256 from a successful kit build beside Join.ps1.' }
         throw 'SharedCar needs shared-car.sha256 from a successful kit build beside Join.ps1.'
     }
     $lines = [IO.File]::ReadAllLines($pair)
-    # Older seat-only builds have two lines. Passenger placement also needs
-    # the launcher from a build that passed the native passenger replay.
+    # Older seat-only builds have two lines. Passenger placement and motion
+    # tests also need the launcher from a build that passed the native replays.
     if ($lines.Count -notin 2, 3 -or
-        ($RenderPassenger -and ($lines.Count -ne 3 -or
+        (($RenderPassenger -or $TestGaits) -and ($lines.Count -ne 3 -or
             $lines[2] -ne "$((Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash) *Join.ps1")) -or
         $lines[0] -ne "$((Get-FileHash -LiteralPath $victory -Algorithm SHA256).Hash) *victory.exe" -or
         $lines[1] -ne "$((Get-FileHash -LiteralPath $plugin -Algorithm SHA256).Hash) *vicewire_remote.asi") {
@@ -137,7 +146,7 @@ if ($IndependentPeds -and -not $PrepareOnly) {
         }
     }
     if (-not $keys.Count) { throw 'The remote_models.txt allowlist is empty.' }
-    $pluginMode = if ($FollowDriver) { 'on follow' } elseif ($RenderPassenger) { 'on ride' } else { 'on' }
+    $pluginMode = if ($TestGaits) { 'on gaits' } elseif ($FollowDriver) { 'on follow' } elseif ($RenderPassenger) { 'on ride' } else { 'on' }
     $ghost = 'ghost = off'
 }
 
