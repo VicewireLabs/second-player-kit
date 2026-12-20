@@ -102,6 +102,7 @@ def main():
         raise SystemExit("Set CMAKE to cmake.exe or add it to PATH.")
     ctest = Path(cmake).resolve(strict=True).with_name("ctest.exe")
     run(sys.executable, "-B", KIT / "tests/test_join.py")
+    run(sys.executable, "-B", KIT / "tests/test_prepare_host.py")
     plugin = out / "plugin"
     run(cmake, "-S", KIT / "source/plugin", "-B", plugin, "-G", "Visual Studio 17 2022",
         "-A", "x64", "-DSHVI_SDK=" + sdk.as_posix())

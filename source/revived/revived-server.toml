@@ -1,0 +1,9 @@
+name = "vicewire"
+bind = "127.0.0.1"
+port = 7777
+lobby = "local"
+max_players = 2
+experimental_players = false
+list_key_file = ""
+voice = false
+pvp = "off"
