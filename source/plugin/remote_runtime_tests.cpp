@@ -520,6 +520,70 @@ void complete(unsigned index, Ref ref) {
     peds[index].live = mock_ped(ref) == &peds[index];
 }
 
+// Exercise the exported entry point, the registered script fiber and the
+// plugin's own settings lookup. Only the game-side ABI is supplied by the host.
+void test_binary(shvi_api api, const fs::path& dir, const fs::path& built) {
+    CHECK(built.is_absolute() && built.filename() == "vicewire_remote.asi" && fs::is_regular_file(built));
+    const auto plugin = dir / "plugins/vicewire_remote.asi";
+    CHECK(fs::create_directory(plugin.parent_path()));
+    CHECK(fs::copy_file(built, plugin));
+    std::ofstream(dir / "remote.txt") << "on ride\n";
+    std::ofstream(dir / "remote_models.txt") << "0x6B13B6B43F959856\n";
+    static const auto library = LoadLibraryExW(plugin.c_str(), nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    CHECK(library);
+    const auto load = std::bit_cast<shvi_plugin_load_fn>(GetProcAddress(library, "shvi_plugin_load"));
+    CHECK(load && load != shvi_plugin_load);
+    static shvi_script_fn entry = nullptr;
+    static auto host = ConvertThreadToFiber(nullptr);
+    CHECK(host);
+    api.script_register = [](void* module, shvi_script_fn fn, void* user) {
+        HMODULE owner = nullptr;
+        CHECK(GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            static_cast<LPCWSTR>(module), &owner) && owner == library);
+        CHECK(!entry && fn && fn != script_main && !user);
+        entry = fn;
+        return SHVI_OK;
+    };
+    api.script_wait = [](std::uint32_t ms) {
+        CHECK(ms == 0);
+        SwitchToFiber(host);
+    };
+    auto old = api;
+    old.abi_minor = 6;
+    CHECK(load(&old) == SHVI_E_ABI_MISMATCH && !entry);
+    CHECK(load(&api) == SHVI_OK && entry && !build_queries);
+    auto fiber = CreateFiber(0, [](void*) {
+        entry(nullptr);
+        CHECK(false); // the script must yield to the host
+    }, nullptr);
+    CHECK(fiber);
+    game_build = kXboxBuild;
+    seated_test = vehicle_present = true;
+    driver = kLocal;
+    TestPublisher writer;
+    const auto tick = [&](remote::Kind kind, bool paired) {
+        const auto flags = (2u << 24) | (7u << 8) | (paired ? 1u << 31 : 0u);
+        writer.record(0, kind, {7, 1}, GetTickCount64(), 0, flags);
+        SwitchToFiber(fiber);
+    };
+    tick(remote::Kind::Pose, false);
+    CHECK(build_queries == 1 && !seat_calls && !starts);
+    CHECK(status_at(dir).find("mode=on\nmailbox=open\npeers=1\n") != std::string::npos);
+    tick(remote::Kind::Pose, true);
+    CHECK(starts == 1 && pins == 1 && !seat_calls);
+    complete(0, {10, 3});
+    tick(remote::Kind::Pose, true);
+    CHECK(unpins == 1 && seat_calls == 1 && same_ref(front, {10, 3}) && !moves);
+    tick(remote::Kind::Left, false);
+    CHECK(deletes == 1 && !front.lo && !peds[0].live && same_ref(driver, kLocal));
+    // The real script has no return path. This test runs in its own process.
+    DeleteFiber(fiber);
+    CHECK(ConvertFiberToThread());
+    CHECK(FreeLibrary(library));
+    CHECK(fs::remove(plugin));
+    std::cout << "Compiled plugin loaded. Old ABI rejected, paired passenger seated and removed on leave. Mock game calls only.\n";
+}
+
 void test_replica_lifecycle(const shvi_api& api, const fs::path& dir) {
     CHECK(fs::create_directory(dir));
     load_mock(api, kXboxBuild);
@@ -1373,6 +1437,10 @@ int wmain(int count, wchar_t** values) {
     const auto dir = fs::current_path() / (L"mock-shvi-" + std::to_wstring(GetCurrentProcessId())
         + L"-" + std::to_wstring(GetTickCount64()));
     CHECK(fs::create_directory(dir));
+    if (count == 3 && std::wstring_view(values[1]) == L"--binary") {
+        test_binary(api, dir, values[2]);
+        return 0;
+    }
     if (count == 2 && std::wstring_view(values[1]) == L"--gaits") {
         test_gaits(api, dir);
         return 0;

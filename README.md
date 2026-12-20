@@ -71,8 +71,11 @@ CMake 3.24+. Set `VICEWIRE_FOXHOUND` to a local clone containing the commit abov
 build directory. Set `CMAKE` to the path of cmake.exe if it is outside PATH.
 With the locked Cargo dependencies cached, run `python -B tests/check_kit.py`
 from this directory. It checks the packaged hashes, builds both patches in an
-isolated tree, and runs launcher, plugin and synthetic network tests. The game
-is never started. Use `-CheckOnly` with Join.ps1 for local installation checks.
+isolated tree, and runs launcher, plugin and synthetic network tests. The
+`plugin_binary` test loads a private copy of the compiled Windows plugin.
+It calls the exported entry point, runs the registered script and checks
+passenger placement and cleanup through a mock game interface. The game is
+never started. Use `-CheckOnly` with Join.ps1 for local installation checks.
 The room code is only checked when a code file is supplied.
 
 Before a multiplayer join, the launcher checks the selected title's x64
