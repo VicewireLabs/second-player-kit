@@ -56,5 +56,36 @@ unavailable" in `shvi\shvi.log` names the missing native.
 
 ## Source
 
-`source\foxhound-mp.patch` is the full change against readmet3xt-lab/foxhound v0.8.2 (GPL-3.0-or-later, licence in
-`runtime\LICENSE`). `source\plugin` is the chooser plugin.
+The original `source\foxhound-mp.patch` applies to readmet3xt-lab/foxhound commit
+`297f58aee64f5141e6601909702ffeaf264565fc` (GPL-3.0-or-later, licence in `runtime\LICENSE`).
+Apply `source\foxhound-session.patch` second for the experimental relay and client.
+`source\plugin` contains the plugin and its Windows tests. The bundled executables
+and plugin predate these source changes.
+
+### Windows verification
+
+Use Python 3.11+, PowerShell 7, Git, Rust with Clippy, VS 2022 x64 build tools and
+CMake 3.24+. Set `VICEWIRE_FOXHOUND` to a local clone containing the commit above,
+`SHVI_SDK` to the ScriptHook VI SDK checkout and `VICEWIRE_BUILD_DIR` to a separate
+build directory. Set `CMAKE` to the path of cmake.exe if it is outside PATH.
+With the locked Cargo dependencies cached, run `python -B tests/check_kit.py`
+from this directory. It checks the packaged hashes, builds both patches in an
+isolated tree, and runs launcher, plugin and synthetic network tests. The game
+is never started. Use `-CheckOnly` with Join.ps1 for local installation checks.
+The room code is only checked when a code file is supplied.
+
+### Private relay tests
+
+The release build produces `g6mp-relay.exe`. Supply a disposable room code through
+`G6MP_SECRET` in the process environment. Use `--bind 127.0.0.1:47860 --max 2`
+for loopback tests. This prototype is for trusted networks. Keep it off the public
+internet. The nine-participant limit comes from mailbox capacity.
+
+For seat arbitration tests, use `--shared-car` on the relay and `shared_car = on`
+in each rebuilt client's private configuration. After the first assignment in
+the client log, put `1 driver` or `1 passenger` in `g6mp-seat.txt` beside that
+client's configuration. Use a higher number for each subsequent command, such as
+`2 switch` or `3 exit`. Each client needs a separate directory. Commands left
+from an earlier session are ignored. The relay assigns seats and shares a pose.
+Vehicle rendering, seat attachments and character animations still need in-game
+verification.
